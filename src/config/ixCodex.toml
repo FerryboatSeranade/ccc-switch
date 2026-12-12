@@ -1,6 +1,7 @@
 model_provider = "OpenAI"
-model = "gpt-6.1-sol"
-review_model = "gpt-6.1-sol"
+model = "gpt-6.2-sol"
+review_model = "gpt-6.2-sol"
+model_reasoning_effort = "low"
 web_search = "live"
 disable_response_storage = true
 network_access = "enabled"

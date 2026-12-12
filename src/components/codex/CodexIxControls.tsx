@@ -1,3 +1,10 @@
+import {
+  Dialog,
+  DialogContent,
+  DialogTitle,
+  DialogDescription,
+} from "@/components/ui/dialog";
+import { isLinux } from "@/lib/platform";
 import { useCallback, useState } from "react";
 import { Code2, History, Loader2, RotateCcw, Shuffle } from "lucide-react";
 import { useTranslation } from "react-i18next";
@@ -10,29 +17,50 @@ import { subscriptionKeys } from "@/lib/query/subscription";
 import { usageKeys } from "@/lib/query/usage";
 import { CodexIxQuickSetup } from "./CodexIxQuickSetup";
 import { Button } from "@/components/ui/button";
-import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipProvider,
+  TooltipTrigger,
+} from "@/components/ui/tooltip";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { cn } from "@/lib/utils";
 
-export function CodexIxControls({ providers }: { providers: Record<string, Provider> }) {
- const appId = "codex";
- const {t}=useTranslation();
- const queryClient=useQueryClient();
- const {data: settings}=useSettingsQuery();
+export function CodexIxControls({
+  slot,
+  currentId,
+  providers,
+}: {
+  slot?: HTMLDivElement | null;
+  currentId: string;
+  providers: Record<string, Provider>;
+}) {
+  const [guide, setGuide] = useState(false);
+  const [appliedSelection, setAppliedSelection] = useState<{
+    model: string;
+    effort: string;
+  }>();
+  const appId = "codex";
+  const { t } = useTranslation();
+  const queryClient = useQueryClient();
+  const { data: settings } = useSettingsQuery();
   const [isRestartingApp, setIsRestartingApp] = useState(false);
   const [isRestartingVsCode, setIsRestartingVsCode] = useState(false);
   const [isSavingUnifyHistory, setIsSavingUnifyHistory] = useState(false);
   const [isMigratingUnifiedHistory, setIsMigratingUnifiedHistory] =
     useState(false);
   const [showUnifyEnableConfirm, setShowUnifyEnableConfirm] = useState(false);
-  const [showUnifyDisableConfirm, setShowUnifyDisableConfirm] =
-    useState(false);
+  const [showUnifyDisableConfirm, setShowUnifyDisableConfirm] = useState(false);
   const [hasUnifyBackup, setHasUnifyBackup] = useState(false);
   const handleCodexQuickConfigured = useCallback(async () => {
     await Promise.all([
       queryClient.invalidateQueries({ queryKey: ["providers", appId] }),
-      queryClient.invalidateQueries({ queryKey: usageKeys.script("default", appId) }),
-      queryClient.invalidateQueries({ queryKey: subscriptionKeys.quota(appId) }),
+      queryClient.invalidateQueries({
+        queryKey: usageKeys.script("default", appId),
+      }),
+      queryClient.invalidateQueries({
+        queryKey: subscriptionKeys.quota(appId),
+      }),
       queryClient.invalidateQueries({ queryKey: ["codex_oauth", "quota"] }),
     ]);
   }, [appId, queryClient]);
@@ -48,12 +76,14 @@ export function CodexIxControls({ providers }: { providers: Record<string, Provi
     );
     try {
       await settingsApi.restartChatGPTApp();
+      setGuide(false);
       toast.success(
         t("provider.restartAppSuccess", {
           defaultValue: "ChatGPT restarted",
         }),
       );
     } catch (error) {
+      setGuide(true);
       console.error("[ProviderList] Failed to restart ChatGPT", error);
       const message =
         typeof error === "string"
@@ -85,12 +115,20 @@ export function CodexIxControls({ providers }: { providers: Record<string, Provi
     );
     try {
       await settingsApi.restartVsCode();
+      if (isLinux()) {
+        toast.info(
+          "请在 VS Code 命令面板执行 Developer: Reload Window 以重新加载扩展",
+        );
+        return;
+      }
+      setGuide(false);
       toast.success(
         t("provider.restartVsCodeSuccess", {
           defaultValue: "VS Code restarted",
         }),
       );
     } catch (error) {
+      setGuide(true);
       console.error("[ProviderList] Failed to restart VS Code", error);
       const message =
         typeof error === "string"
@@ -274,13 +312,53 @@ export function CodexIxControls({ providers }: { providers: Record<string, Provi
   const codexQuickSetup =
     appId === "codex" ? (
       <CodexIxQuickSetup
+        slot={slot}
         providers={providers}
+        currentId={currentId}
+        onApplied={(selection) => {
+          setAppliedSelection(selection);
+          setGuide(true);
+        }}
         onConfigured={handleCodexQuickConfigured}
       />
     ) : null;
 
-
- return <div className="space-y-4 border-t border-border pt-4">
+  return (
+    <div className="space-y-4 border-t border-border pt-4">
+      <Dialog open={guide} onOpenChange={setGuide}>
+        <DialogContent
+          className="max-w-md gap-4 p-6"
+          onInteractOutside={() => setGuide(false)}
+        >
+          <DialogTitle>重启客户端以加载新配置</DialogTitle>
+          <DialogDescription>
+            {appliedSelection && (
+              <span className="mb-1 block break-all font-medium text-foreground">
+                {appliedSelection.model} · {appliedSelection.effort}
+              </span>
+            )}
+            请先保存工作，再选择正在使用的应用。
+          </DialogDescription>
+          <Button
+            disabled={isRestartingApp || isRestartingVsCode}
+            onClick={handleRestartApp}
+          >
+            <RotateCcw className="mr-2 size-4" />
+            {isRestartingApp ? "正在重启…" : "重启 ChatGPT（含 Codex）"}
+          </Button>
+          <Button
+            variant="outline"
+            disabled={isRestartingApp || isRestartingVsCode}
+            onClick={handleRestartVsCode}
+          >
+            <Code2 className="mr-2 size-4" />
+            {isRestartingVsCode ? "正在重启…" : "重启 VS Code"}
+          </Button>
+          <Button variant="ghost" onClick={() => setGuide(false)}>
+            稍后重启
+          </Button>
+        </DialogContent>
+      </Dialog>
       {appId === "codex" && (
         <div className="flex flex-wrap items-center justify-end gap-2">
           <TooltipProvider delayDuration={300}>
@@ -382,7 +460,10 @@ export function CodexIxControls({ providers }: { providers: Record<string, Provi
                   type="button"
                   variant="outline"
                   size="sm"
-                  className="h-8 gap-1.5 text-xs"
+                  className={cn(
+                    "h-8 gap-1.5 text-xs",
+                    guide && "ring-2 ring-blue-500",
+                  )}
                   onClick={handleRestartApp}
                   disabled={isRestartingApp}
                   title={t("provider.restartAppTooltip", {
@@ -421,7 +502,10 @@ export function CodexIxControls({ providers }: { providers: Record<string, Provi
                   type="button"
                   variant="outline"
                   size="sm"
-                  className="h-8 gap-1.5 text-xs"
+                  className={cn(
+                    "h-8 gap-1.5 text-xs",
+                    guide && "ring-2 ring-blue-500",
+                  )}
                   onClick={handleRestartVsCode}
                   disabled={isRestartingVsCode}
                   title={t("provider.restartVsCodeTooltip", {
@@ -485,5 +569,7 @@ export function CodexIxControls({ providers }: { providers: Record<string, Provi
         onCancel={() => setShowUnifyDisableConfirm(false)}
       />
 
-{codexQuickSetup}</div>;
+      {codexQuickSetup}
+    </div>
+  );
 }

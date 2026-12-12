@@ -1,3 +1,4 @@
+import { GraduationCap } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   CheckCircle2,
@@ -19,6 +20,7 @@ import { providersApi, settingsApi } from "@/lib/api";
 import { useUpdate } from "@/contexts/UpdateContext";
 import { Badge } from "@/components/ui/badge";
 import { WhatsNewDialog } from "@/components/WhatsNewDialog";
+import { startOnboardingTour } from "@/lib/onboardingTour";
 import { WHATS_NEW_ENTRIES, entriesUpTo } from "@/lib/whatsNew";
 import ccswitchLogo from "@/assets/icons/logo.svg";
 import { extractErrorMessage } from "@/utils/errorUtils";
@@ -375,6 +377,15 @@ export function AboutSection({
             {t("whatsNew.recentTitle")}
           </Button>
         )}
+        <Button
+          type="button"
+          variant="neutral"
+          size="compact"
+          onClick={startOnboardingTour}
+        >
+          <GraduationCap className="h-3.5 w-3.5" />
+          {t("tutorial.open")}
+        </Button>
       </div>
 
       {!starPromptDismissed && (

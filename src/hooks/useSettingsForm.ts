@@ -1,5 +1,5 @@
 import { DEFAULT_VISIBLE_APPS } from "@/config/appConfig";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useMemo, useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useSettingsQuery } from "@/lib/query";
 import {
@@ -29,6 +29,29 @@ const isSupportedLanguage = (lang?: string | null): boolean => {
   return isLanguage(normalized) || normalized.startsWith("zh-");
 };
 
+function normalizeSettings(
+  data: Settings,
+  readPersistedLanguage: () => Language,
+): SettingsFormState {
+  return {
+    ...data,
+    showInTray: data.showInTray ?? true,
+    minimizeToTrayOnClose: data.minimizeToTrayOnClose ?? true,
+    useAppWindowControls: data.useAppWindowControls ?? false,
+    enableClaudePluginIntegration: data.enableClaudePluginIntegration ?? true,
+    launchOnStartup: data.launchOnStartup ?? true,
+    visibleApps: data.visibleApps ?? DEFAULT_VISIBLE_APPS,
+    silentStartup: data.silentStartup ?? false,
+    skipClaudeOnboarding: data.skipClaudeOnboarding ?? false,
+    preserveCodexOfficialAuthOnSwitch:
+      data.preserveCodexOfficialAuthOnSwitch ?? true,
+    unifyCodexSessionHistory: data.unifyCodexSessionHistory ?? true,
+    codexStackClassicTools: data.codexStackClassicTools ?? true,
+    ...sanitizeDirectoryFields(data),
+    language: normalizeLanguage(data.language ?? readPersistedLanguage()),
+  };
+}
+
 export interface UseSettingsFormResult {
   settings: SettingsFormState | null;
   isLoading: boolean;
@@ -51,12 +74,6 @@ export function useSettingsForm(): UseSettingsFormResult {
   const { i18n } = useTranslation();
   const { data, isLoading } = useSettingsQuery();
 
-  const [settingsState, setSettingsState] = useState<SettingsFormState | null>(
-    null,
-  );
-
-  const initialLanguageRef = useRef<Language>("zh");
-
   const readPersistedLanguage = useCallback((): Language => {
     if (typeof window !== "undefined") {
       const stored = window.localStorage.getItem("language");
@@ -66,6 +83,15 @@ export function useSettingsForm(): UseSettingsFormResult {
     }
     return normalizeLanguage(i18n.language);
   }, [i18n]);
+
+  const savedSettings = useMemo(
+    () => (data ? normalizeSettings(data, readPersistedLanguage) : null),
+    [data, readPersistedLanguage],
+  );
+  const [settingsState, setSettingsState] = useState(savedSettings);
+  const initialLanguageRef = useRef(
+    savedSettings?.language ?? DEFAULT_LANGUAGE,
+  );
 
   const syncLanguage = useCallback(
     (lang: Language) => {
@@ -77,7 +103,7 @@ export function useSettingsForm(): UseSettingsFormResult {
     [i18n],
   );
 
-  // 初始化设置数据
+  // 后续查询返回新设置时同步表单。
   useEffect(() => {
     if (!data) return;
 

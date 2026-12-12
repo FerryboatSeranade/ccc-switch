@@ -34,7 +34,7 @@ use crate::database::Database;
 use crate::error::AppError;
 use crate::live::engine::{digest, read_current, DeviceStore, LiveFile};
 use crate::live::patch::toml::{value_text, TomlDocPatch, TomlSteps};
-use crate::live::patch::{Guarded, LivePatch, WholeFile};
+use crate::live::patch::{Guarded, LivePatch, LiveWriteError, WholeFile};
 use crate::live::project::codex::{
     official_mirror_table, proxy_route_table, requires_openai_auth, row_catalog_pointer,
     without_row_catalog, CodexConfigPatch, CodexProjection, KnownTable, Route, RouteAuth,
@@ -474,7 +474,12 @@ fn row_facts(db: &Database) -> Result<RowFacts, AppError> {
         third_party_keys: Vec::new(),
         official_logins: Vec::new(),
     };
-    for provider in db.get_all_providers(&AppType::Codex)?.values() {
+    // 写的是另一行：读不出来的行没有能认出来的内容（和旧版把它读成空配置一样），跳过。
+    for provider in db
+        .get_provider_rows(&AppType::Codex)?
+        .into_readable("Codex 写入前收集各行的凭据")
+        .values()
+    {
         let auth = provider.settings_config.get("auth");
         if is_official(provider) {
             if managed_account(provider).is_none() {
@@ -486,8 +491,23 @@ fn row_facts(db: &Database) -> Result<RowFacts, AppError> {
             }
             continue;
         }
-        if let Some(key) = auth.and_then(extract_codex_auth_api_key) {
-            facts.third_party_keys.push(key);
+        // 只收真的指向第三方上游的行的 Key（路由表，或旧版顶层的 `openai_base_url`）。首启从
+        // `codex login --with-api-key` 导入的 default 行也是非官方，但它的 config 没有路由，
+        // Key 就是用户自己的登录：收进来会把 live 里这份登录认成残留，切到第三方时删掉、不进
+        // 暂存，切回官方也还不回来（#10195）。
+        let routes_elsewhere =
+            crate::proxy::providers::has_explicit_codex_third_party_upstream(provider)
+                || provider
+                    .settings_config
+                    .get("config")
+                    .and_then(Value::as_str)
+                    .and_then(|text| text.parse::<toml_edit::DocumentMut>().ok())
+                    .and_then(|doc| doc.get("openai_base_url")?.as_str().map(str::to_string))
+                    .is_some_and(|url| !url.trim().is_empty());
+        if routes_elsewhere {
+            if let Some(key) = auth.and_then(extract_codex_auth_api_key) {
+                facts.third_party_keys.push(key);
+            }
         }
         let Some(doc) = provider
             .settings_config
@@ -560,6 +580,7 @@ fn row_auth(provider: &Provider) -> Value {
 
 /// 在内存里算好的一次 Codex 写入。
 pub(crate) struct Planned {
+    ix_direct: bool,
     ix_api_key: Option<String>,
     config: CodexConfigPatch,
     /// 第三方路由表的凭据来源：写入时按盘上有没有登录定 `requires_openai_auth`。
@@ -587,6 +608,86 @@ impl Planned {
     pub(crate) fn config(&self) -> &CodexConfigPatch {
         &self.config
     }
+}
+
+// Codex overlays the active profile on top of the document. Fail the entire
+// transaction rather than silently editing someone else's named profile.
+struct CheckIxProfile;
+
+impl TomlDocPatch for CheckIxProfile {
+    fn apply_to(
+        &self,
+        _path: &std::path::Path,
+        doc: &mut toml_edit::DocumentMut,
+    ) -> Result<(), LiveWriteError> {
+        let Some(name) = doc.get("profile").and_then(Item::as_str) else {
+            return Ok(());
+        };
+        let Some(profile) = doc.get("profiles").and_then(|profiles| profiles.get(name)) else {
+            return Ok(());
+        };
+        for key in ["model", "model_reasoning_effort", "model_catalog_json"] {
+            if let Some(value) = profile.get(key) {
+                if value.as_str() != doc.get(key).and_then(Item::as_str) {
+                    return Err(LiveWriteError::Route {
+                        profile: name.to_owned(),
+                        key: key.to_owned(),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn verify_ix_restart(settings: &Value) -> Result<(), AppError> {
+    let text = crate::codex_config::read_codex_config_text()?;
+    let doc: toml::Value = toml::from_str(&text)
+        .map_err(|_| AppError::Config("重启前无法解析 Codex config.toml".into()))?;
+    let model = crate::codex_config::ix_selected_model(settings);
+    let effort = crate::codex_config::ix_effort(settings);
+    let mismatch = || {
+        AppError::Config(format!(
+            "重启前校验失败：Codex 配置或模型目录与 {model} / {effort} 不一致，请重新应用配置"
+        ))
+    };
+    if doc.get("model").and_then(toml::Value::as_str) != Some(model)
+        || doc
+            .get("model_reasoning_effort")
+            .and_then(toml::Value::as_str)
+            != Some(effort)
+    {
+        return Err(mismatch());
+    }
+    let saved = crate::codex_config::ix_saved_models(settings);
+    // First-time setup can still be using server discovery before the model list arrives.
+    if !crate::live::project::codex::live_catalog_is_ours(&text) {
+        return saved.is_empty().then_some(()).ok_or_else(mismatch);
+    }
+    let pointer = doc
+        .get("model_catalog_json")
+        .and_then(toml::Value::as_str)
+        .ok_or_else(mismatch)?;
+    let target = crate::codex_config::get_codex_config_dir().join(pointer);
+    if target != get_codex_model_catalog_path() {
+        return Err(mismatch());
+    }
+    let catalog: Value = crate::config::read_json_file(&target)?;
+    let models = catalog["models"].as_array().ok_or_else(mismatch)?;
+    let first = models.first().ok_or_else(mismatch)?;
+    let levels = first["supported_reasoning_levels"]
+        .as_array()
+        .ok_or_else(mismatch)?;
+    if first["slug"] != model
+        || first["default_reasoning_level"] != effort
+        || !levels.iter().any(|level| level["effort"] == effort)
+        || saved.iter().any(|id| !models.iter().any(|row| row["slug"] == *id))
+        || levels.len() < 2
+    {
+        return Err(mismatch());
+    }
+    log::info!("IX Codex restart configuration verified: {model} / {effort}");
+    Ok(())
 }
 
 /// 算出写入内容；行有问题（比如会把官方登录发给第三方）就在这里报错，什么都不写。
@@ -727,10 +828,12 @@ pub(crate) fn plan(
         }
     };
 
+    let mut ix_direct = false;
     if let (Target::Direct(Some(ix)), RouteWrite::Custom(table)) = (target, &route) {
         if ix.settings_config["__ccSwitchProviderType"] == "ix_gogoai"
-            && table.get("base_url").and_then(Item::as_str) == Some("https://code.gogoais.com/v1")
+            && table.get("base_url").and_then(Item::as_str).is_some_and(|url| url.starts_with("https://"))
         {
+            ix_direct = true;
             let template = include_str!("../../../../src/config/ixCodex.toml")
                 .parse::<toml_edit::DocumentMut>().expect("valid bundled IX template");
             for (key, item) in template.iter() {
@@ -738,7 +841,16 @@ pub(crate) fn plan(
                     if let Some(value) = item.as_value() {
                         top.retain(|(name, _)| name != key);
                         exclusive.retain(|(name, _)| name != key);
-                        top.push((key.into(), value.clone()));
+                        let setting = match key {
+                            "model_reasoning_effort" => {
+                                TomlValue::from(crate::codex_config::ix_effort(&ix.settings_config))
+                            }
+                            "model" | "review_model" => TomlValue::from(
+                                crate::codex_config::ix_selected_model(&ix.settings_config),
+                            ),
+                            _ => value.clone(),
+                        };
+                        top.push((key.into(), setting));
                     }
                 }
             }
@@ -749,7 +861,7 @@ pub(crate) fn plan(
             for key in ["name", "wire_api", "requires_openai_auth", "http_headers"] {
                 relay.insert(key, template["model_providers"]["OpenAI"][key].clone());
             }
-            relay.insert("model_catalog_url", toml_edit::value("https://code.gogoais.com/v1/models"));
+            relay.insert("model_catalog_url", toml_edit::value(format!("{}/models", table["base_url"].as_str().unwrap().trim_end_matches('/'))));
             route = RouteWrite::BuiltIn { id: "OpenAI".into(), table: Some(relay) };
             stamp = None;
         }
@@ -776,6 +888,8 @@ pub(crate) fn plan(
     }
     if let Some(catalog) = &stack_catalog {
         let (model, effort) = crate::settings::codex_stack_subagent();
+        // 原生 slug 只对应官方默认那家：默认换成第三方后，同名的第三方模型不能顶替。
+        let model = model.filter(|m| m.starts_with("ccs-") || provider.is_some_and(is_official));
         nested.extend(stack_subagent_nested(
             catalog,
             model.as_deref(),
@@ -798,6 +912,10 @@ pub(crate) fn plan(
         }
         _ => None,
     };
+    if ix_direct && catalog.is_some() {
+        // The managed list supersedes any stale model catalogue in the saved row.
+        top.retain(|(key, _)| key != "model_catalog_json");
+    }
     let catalog = catalog
         .map(|catalog| sorted_json_bytes(&catalog))
         .transpose()?;
@@ -830,6 +948,7 @@ pub(crate) fn plan(
         without_login,
     );
     Ok(Planned {
+        ix_direct,
         ix_api_key: provider
             .filter(|provider| {
                 provider
@@ -944,8 +1063,8 @@ fn stack_subagent_nested(
 }
 
 /// 聚合面板「子代理模型」下拉的选项：发布 Stack 模型的成员（按名单顺序）发布的每个模型，
-/// 带上它在合并目录里的推理强度档位。和 [`stack_catalog`] 用同一份行（只算本地，不取官方
-/// 列表），配置坏掉的成员同样跳过。
+/// 带上它在合并目录里的推理强度档位。和 [`stack_catalog`] 用同一份第三方行，
+/// 配置坏掉的成员同样跳过。官方行见 [`published_official_subagent_choices`]。
 pub(crate) fn stack_subagent_choices(
     members: &[Member],
 ) -> Vec<crate::mode::stack::StackSubagentModel> {
@@ -984,6 +1103,56 @@ pub(crate) fn stack_subagent_choices(
         }
     }
     choices
+}
+
+/// Only the active official route may expose unprefixed catalog models.
+pub(crate) fn published_official_subagent_choices(
+    provider: &Provider,
+) -> Vec<crate::mode::stack::StackSubagentModel> {
+    if !is_official(provider) || route_owns_catalog(provider) {
+        return Vec::new();
+    }
+    crate::config::read_json_file::<Value>(&get_codex_model_catalog_path())
+        .map(|catalog| official_subagent_choices(&catalog, provider))
+        .unwrap_or_default()
+}
+
+fn official_subagent_choices(
+    catalog: &Value,
+    provider: &Provider,
+) -> Vec<crate::mode::stack::StackSubagentModel> {
+    catalog
+        .get("models")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|entry| entry.get("visibility").and_then(Value::as_str) == Some("list"))
+        .filter(|entry| {
+            entry.get("multi_agent_version").and_then(Value::as_str) != Some("disabled")
+        })
+        .filter_map(|entry| {
+            let model = entry.get("slug")?.as_str()?;
+            // Keep this aligned with the UI's reserved-prefix filtering, including
+            // incomplete ccs-* names that the router treats as plain models.
+            if model.starts_with("ccs-") {
+                return None;
+            }
+            let display = entry
+                .get("display_name")
+                .and_then(Value::as_str)
+                .unwrap_or(model);
+            Some(crate::mode::stack::StackSubagentModel {
+                id: model.to_string(),
+                provider_id: provider.id.clone(),
+                display_name: crate::mode::stack::display_name(display, &provider.name),
+                efforts: catalog_entry_efforts(entry).map(str::to_string).collect(),
+                default_effort: entry
+                    .get("default_reasoning_level")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+            })
+        })
+        .collect()
 }
 
 /// 目录条目支持的推理强度（`supported_reasoning_levels[].effort`）。
@@ -1389,6 +1558,9 @@ pub(crate) fn run_with_edits(
         config_steps.push(edits);
     }
     config_steps.push(&config);
+    if planned.ix_direct {
+        config_steps.push(&CheckIxProfile);
+    }
     let config_patch = TomlSteps(config_steps);
 
     let mut changes: Vec<FileChange<'_>> = Vec::new();
@@ -1451,8 +1623,29 @@ pub(crate) fn preflight(db: &Database, provider: &Provider) -> Result<(), AppErr
 
 #[cfg(test)]
 mod tests {
-    use super::{is_proxy_base_url, stack_subagent_nested};
+    use super::{is_proxy_base_url, official_subagent_choices, stack_subagent_nested, Provider};
     use serde_json::json;
+
+    #[test]
+    fn official_subagent_choices_only_offer_published_usable_native_models() {
+        let provider = Provider::with_id("official".into(), "OpenAI".into(), json!({}), None);
+        let catalog = json!({"models": [
+            {"slug": "gpt-official", "visibility": "list", "display_name": "GPT", "supported_reasoning_levels": [{"effort": "high"}], "default_reasoning_level": "high"},
+            {"slug": "hidden", "visibility": "hide"},
+            {"slug": "disabled", "visibility": "list", "multi_agent_version": "disabled"},
+            {"slug": "ccs-other/gpt", "visibility": "list"},
+            {"slug": "ccs-malformed", "visibility": "list"},
+            {"visibility": "list"}
+        ]});
+        let choices = official_subagent_choices(&catalog, &provider);
+        assert_eq!(choices.len(), 1);
+        assert_eq!(choices[0].id, "gpt-official");
+        assert_eq!(choices[0].provider_id, "official");
+        assert_eq!(choices[0].display_name, "GPT（OpenAI）");
+        assert_eq!(choices[0].efforts, vec!["high"]);
+        assert_eq!(choices[0].default_effort.as_deref(), Some("high"));
+        assert!(official_subagent_choices(&json!({}), &provider).is_empty());
+    }
 
     /// 子代理设置按合并目录校验：不在目录里、或者父 agent 用新版工具时会拒收的
     /// （`multi_agent_version = "disabled"`）都不写；强度不在档位里只写模型。

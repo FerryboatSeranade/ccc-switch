@@ -74,6 +74,42 @@ fn merge_settings_for_save(
     incoming
 }
 
+/// 尽力而为：某一项写不进去只记日志，下次开关或编辑时还会再写。
+fn reproject_qoder_edition(state: &crate::store::AppState) {
+    if let Err(err) = crate::mcp::qoder::sync_enabled(state) {
+        log::warn!("切换 Qoder 版本后写入 MCP 失败: {err}");
+    }
+    if let Err(err) =
+        crate::services::SkillService::sync_to_app(&state.db, &crate::app_config::AppType::Qoder)
+    {
+        log::warn!("切换 Qoder 版本后写入 Skills 失败: {err:#}");
+    }
+    if let Err(err) =
+        crate::services::PromptService::sync_to_live(state, crate::app_config::AppType::Qoder)
+    {
+        log::warn!("切换 Qoder 版本后写入提示词失败: {err}");
+    }
+}
+
+/// 尽力而为：切换 WorkBuddy 版本后把已开启的 MCP、Skills、提示词重新写进选中版本的目录。
+fn reproject_workbuddy_edition(state: &crate::store::AppState) {
+    if let Err(err) = crate::mcp::workbuddy::sync_enabled(state) {
+        log::warn!("切换 WorkBuddy 版本后写入 MCP 失败: {err}");
+    }
+    if let Err(err) = crate::services::SkillService::sync_to_app(
+        &state.db,
+        &crate::app_config::AppType::WorkBuddy,
+    ) {
+        log::warn!("切换 WorkBuddy 版本后写入 Skills 失败: {err:#}");
+    }
+    if let Err(err) = crate::services::PromptService::sync_to_live_preserving_existing(
+        state,
+        crate::app_config::AppType::WorkBuddy,
+    ) {
+        log::warn!("切换 WorkBuddy 版本后写入提示词失败: {err}");
+    }
+}
+
 #[tauri::command]
 pub async fn get_settings() -> Result<crate::settings::AppSettings, String> {
     Ok(crate::settings::get_settings_for_frontend())
@@ -99,15 +135,73 @@ pub async fn save_settings(
             != existing.codex_stack_subagent_reasoning_effort
         || merged.codex_stack_auto_review_model != existing.codex_stack_auto_review_model;
     let tray_style_changed = merged.native_tray_menu != existing.native_tray_menu;
+    let visible_apps_changed = merged.visible_apps.clone().unwrap_or_default()
+        != existing.visible_apps.clone().unwrap_or_default();
+    let auto_update_disabled = existing.auto_update_enabled && !merged.auto_update_enabled;
     let without_login_changed =
         merged.codex_proxy_without_official_login != existing.codex_proxy_without_official_login;
     let preserve_login_changed = merged.preserve_codex_official_auth_on_switch
         != existing.preserve_codex_official_auth_on_switch;
-    crate::settings::update_settings(merged)?;
+    let prev_qoder_edition = crate::qoder_config::edition_for(&existing);
+    let next_qoder_edition = crate::qoder_config::edition_for(&merged);
+    let qoder_edition_changed = next_qoder_edition != prev_qoder_edition;
+    let qoder_dir_changed = match next_qoder_edition {
+        crate::qoder_config::QoderEdition::Global => {
+            merged.qoder_config_dir != existing.qoder_config_dir
+        }
+        crate::qoder_config::QoderEdition::Cn => {
+            merged.qoder_cn_config_dir != existing.qoder_cn_config_dir
+        }
+    };
+    let prev_workbuddy_edition = crate::workbuddy_config::edition_for(&existing);
+    let next_workbuddy_edition = crate::workbuddy_config::edition_for(&merged);
+    let workbuddy_edition_changed = next_workbuddy_edition != prev_workbuddy_edition;
+    let workbuddy_dir_changed = match next_workbuddy_edition {
+        crate::workbuddy_config::WorkBuddyEdition::Cn => {
+            merged.workbuddy_config_dir != existing.workbuddy_config_dir
+        }
+        crate::workbuddy_config::WorkBuddyEdition::Global => {
+            merged.workbuddy_ai_config_dir != existing.workbuddy_ai_config_dir
+        }
+    };
+    let next_copilot_vscode = merged.copilot_vscode.clone();
+    let previous_copilot_vscode = existing.copilot_vscode.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::copilot_config::save_vscode_settings(
+            &previous_copilot_vscode,
+            &next_copilot_vscode,
+            || crate::settings::update_settings(merged),
+        )
+    })
+    .await
+    .map_err(|error| format!("Settings save task failed: {error}"))??;
+
+    // Qoder / WorkBuddy 只写选中的那个版本：换了版本或目录就把 MCP、Skills、提示词重新写进目标目录。
+    if qoder_edition_changed || qoder_dir_changed {
+        reproject_qoder_edition(state.inner());
+    }
+    if workbuddy_edition_changed || workbuddy_dir_changed {
+        reproject_workbuddy_edition(state.inner());
+    }
 
     // 原生托盘菜单 / 托盘面板当场切换，不用重启。
     if tray_style_changed {
         crate::tray::apply_tray_style(&app);
+    } else if visible_apps_changed
+        || qoder_edition_changed
+        || qoder_dir_changed
+        || workbuddy_edition_changed
+        || workbuddy_dir_changed
+    {
+        // 托盘只列应用页里开着的应用：不管从哪条路径保存（侧栏「从侧栏隐藏」不会再调
+        // update_tray_menu），开关一变就重建托盘。Qoder / WorkBuddy 的「已添加」按当前版本的文件现算，
+        // 换了版本或目录也要重建。
+        crate::tray::refresh_tray_menu(&app);
+    }
+
+    // 关闭自动更新时立即释放内存里已下载的安装包字节，避免几十 MB 常驻进程。
+    if auto_update_disabled {
+        crate::app_update::discard_pending(&app);
     }
 
     // 立即重写，失败时回滚设置，免得界面显示已改好、客户端还是旧的。
@@ -520,63 +614,41 @@ mod tests {
     };
 
     #[test]
-    fn save_settings_should_keep_the_existing_lightweight_mode() {
+    fn save_settings_preserves_backend_owned_fields_and_omitted_sync_configs() {
         let existing = AppSettings {
             lightweight_mode: true,
-            ..AppSettings::default()
-        };
-
-        let merged = merge_settings_for_save(AppSettings::default(), &existing);
-
-        assert!(merged.lightweight_mode);
-    }
-
-    #[test]
-    fn save_settings_should_keep_the_existing_proxy_client_host() {
-        let existing = AppSettings {
             proxy_client_host: Some("172.25.144.1".to_string()),
-            ..AppSettings::default()
-        };
-
-        let merged = merge_settings_for_save(AppSettings::default(), &existing);
-
-        assert_eq!(merged.proxy_client_host.as_deref(), Some("172.25.144.1"));
-    }
-
-    #[test]
-    fn save_settings_should_preserve_existing_webdav_when_payload_omits_it() {
-        let existing = AppSettings {
             webdav_sync: Some(WebDavSyncSettings {
                 base_url: "https://dav.example.com".to_string(),
                 username: "alice".to_string(),
                 password: "secret".to_string(),
                 ..WebDavSyncSettings::default()
             }),
-            ..AppSettings::default()
-        };
-
-        let incoming = AppSettings::default();
-        let merged = merge_settings_for_save(incoming, &existing);
-
-        assert!(merged.webdav_sync.is_some());
-        assert_eq!(
-            merged.webdav_sync.as_ref().map(|v| v.base_url.as_str()),
-            Some("https://dav.example.com")
-        );
-    }
-
-    #[test]
-    fn save_settings_should_keep_incoming_webdav_when_present() {
-        let existing = AppSettings {
-            webdav_sync: Some(WebDavSyncSettings {
-                base_url: "https://dav.old.example.com".to_string(),
-                username: "old".to_string(),
-                password: "old-pass".to_string(),
-                ..WebDavSyncSettings::default()
+            s3_sync: Some(S3SyncSettings {
+                bucket: "bucket".to_string(),
+                access_key_id: "ak".to_string(),
+                secret_access_key: "s3-secret".to_string(),
+                ..S3SyncSettings::default()
             }),
             ..AppSettings::default()
         };
 
+        let merged = merge_settings_for_save(AppSettings::default(), &existing);
+        assert!(merged.lightweight_mode);
+        assert_eq!(merged.proxy_client_host.as_deref(), Some("172.25.144.1"));
+        assert_eq!(
+            merged.webdav_sync.as_ref().map(|v| v.base_url.as_str()),
+            Some("https://dav.example.com")
+        );
+        assert_eq!(
+            merged
+                .s3_sync
+                .as_ref()
+                .map(|v| v.secret_access_key.as_str()),
+            Some("s3-secret")
+        );
+
+        // Explicit incoming sync settings replace the previous values.
         let incoming = AppSettings {
             webdav_sync: Some(WebDavSyncSettings {
                 base_url: "https://dav.new.example.com".to_string(),
@@ -586,21 +658,21 @@ mod tests {
             }),
             ..AppSettings::default()
         };
-
-        let merged = merge_settings_for_save(incoming, &existing);
-
+        let replaced = merge_settings_for_save(incoming, &existing);
         assert_eq!(
-            merged.webdav_sync.as_ref().map(|v| v.base_url.as_str()),
+            replaced.webdav_sync.as_ref().map(|v| v.base_url.as_str()),
             Some("https://dav.new.example.com")
+        );
+        assert_eq!(
+            replaced.webdav_sync.as_ref().map(|v| v.password.as_str()),
+            Some("new-pass")
         );
     }
 
-    /// Regression test: frontend always receives empty password from
-    /// get_settings_for_frontend(). If a component accidentally spreads
-    /// the full settings object into save_settings, the empty password
-    /// must NOT overwrite the existing one.
+    /// Frontend receives redacted empty secrets from `get_settings_for_frontend()`;
+    /// saving a spread settings object must never wipe stored credentials.
     #[test]
-    fn save_settings_should_preserve_password_when_incoming_has_empty_password() {
+    fn save_settings_preserves_existing_secrets_when_incoming_is_empty() {
         let existing = AppSettings {
             webdav_sync: Some(WebDavSyncSettings {
                 base_url: "https://dav.example.com".to_string(),
@@ -608,216 +680,105 @@ mod tests {
                 password: "secret".to_string(),
                 ..WebDavSyncSettings::default()
             }),
+            s3_sync: Some(S3SyncSettings {
+                bucket: "bucket".to_string(),
+                access_key_id: "ak".to_string(),
+                secret_access_key: "s3-secret".to_string(),
+                ..S3SyncSettings::default()
+            }),
             ..AppSettings::default()
         };
-
-        // Simulate frontend sending settings with cleared password
         let incoming = AppSettings {
             webdav_sync: Some(WebDavSyncSettings {
                 base_url: "https://dav.example.com".to_string(),
                 username: "alice".to_string(),
-                password: "".to_string(),
+                password: String::new(),
                 ..WebDavSyncSettings::default()
+            }),
+            s3_sync: Some(S3SyncSettings {
+                bucket: "bucket".to_string(),
+                access_key_id: "ak".to_string(),
+                secret_access_key: String::new(),
+                ..S3SyncSettings::default()
             }),
             ..AppSettings::default()
         };
-
-        let merged = merge_settings_for_save(incoming, &existing);
-
+        let merged = merge_settings_for_save(incoming.clone(), &existing);
         assert_eq!(
             merged.webdav_sync.as_ref().map(|v| v.password.as_str()),
-            Some("secret"),
-            "empty password from frontend must not overwrite existing password"
+            Some("secret")
         );
-    }
-
-    /// When both incoming and existing have no password, merge should
-    /// work without panicking and keep the empty state.
-    #[test]
-    fn save_settings_should_handle_both_empty_passwords() {
-        let existing = AppSettings {
-            webdav_sync: Some(WebDavSyncSettings {
-                base_url: "https://dav.example.com".to_string(),
-                username: "alice".to_string(),
-                password: "".to_string(),
-                ..WebDavSyncSettings::default()
-            }),
-            ..AppSettings::default()
-        };
-
-        let incoming = AppSettings {
-            webdav_sync: Some(WebDavSyncSettings {
-                base_url: "https://dav.example.com".to_string(),
-                username: "alice".to_string(),
-                password: "".to_string(),
-                ..WebDavSyncSettings::default()
-            }),
-            ..AppSettings::default()
-        };
-
-        let merged = merge_settings_for_save(incoming, &existing);
-
         assert_eq!(
-            merged.webdav_sync.as_ref().map(|v| v.password.as_str()),
+            merged
+                .s3_sync
+                .as_ref()
+                .map(|v| v.secret_access_key.as_str()),
+            Some("s3-secret")
+        );
+
+        // Both empty stays empty without panicking.
+        let both_empty = merge_settings_for_save(incoming.clone(), &incoming);
+        assert_eq!(
+            both_empty.webdav_sync.as_ref().map(|v| v.password.as_str()),
             Some("")
         );
     }
 
     #[test]
-    fn save_settings_should_preserve_existing_s3_when_payload_omits_it() {
-        let existing = AppSettings {
-            s3_sync: Some(S3SyncSettings {
-                bucket: "bucket".to_string(),
-                access_key_id: "ak".to_string(),
-                secret_access_key: "secret".to_string(),
-                ..S3SyncSettings::default()
-            }),
-            ..AppSettings::default()
-        };
-
-        let incoming = AppSettings::default();
-        let merged = merge_settings_for_save(incoming, &existing);
-
-        assert!(merged.s3_sync.is_some());
-        assert_eq!(
-            merged
-                .s3_sync
-                .as_ref()
-                .map(|v| v.secret_access_key.as_str()),
-            Some("secret")
-        );
-    }
-
-    #[test]
-    fn save_settings_should_preserve_s3_secret_when_incoming_has_empty_secret() {
-        let existing = AppSettings {
-            s3_sync: Some(S3SyncSettings {
-                bucket: "bucket".to_string(),
-                access_key_id: "ak".to_string(),
-                secret_access_key: "secret".to_string(),
-                ..S3SyncSettings::default()
-            }),
-            ..AppSettings::default()
-        };
-
-        let incoming = AppSettings {
-            s3_sync: Some(S3SyncSettings {
-                bucket: "bucket".to_string(),
-                access_key_id: "ak".to_string(),
-                secret_access_key: "".to_string(),
-                ..S3SyncSettings::default()
-            }),
-            ..AppSettings::default()
-        };
-
-        let merged = merge_settings_for_save(incoming, &existing);
-
-        assert_eq!(
-            merged
-                .s3_sync
-                .as_ref()
-                .map(|v| v.secret_access_key.as_str()),
-            Some("secret")
-        );
-    }
-
-    #[test]
-    fn save_settings_should_preserve_local_migrations_when_payload_omits_it() {
-        let existing = AppSettings {
-            local_migrations: Some(LocalMigrations {
-                codex_third_party_history_provider_bucket_v1: Some(
-                    CodexThirdPartyHistoryProviderBucketMigration {
-                        completed_at: "2026-05-20T00:00:00Z".to_string(),
-                        target_provider_id: "custom".to_string(),
-                        source_provider_ids: vec!["rightcode".to_string()],
-                        migrated_jsonl_files: 2,
-                        migrated_state_rows: 3,
-                        scanned_history_files: true,
-                    },
-                ),
-                codex_provider_template_v1: Some(CodexProviderTemplateMigration {
-                    completed_at: "2026-05-20T00:01:00Z".to_string(),
-                    migrated_provider_ids: vec!["legacy".to_string()],
-                }),
-                codex_official_history_unify_v1: Some(CodexOfficialHistoryUnifyMigration {
-                    completed_at: "2026-06-12T00:00:00Z".to_string(),
+    fn save_settings_always_keeps_backend_local_migrations_authoritative() {
+        let sample_migrations = LocalMigrations {
+            codex_third_party_history_provider_bucket_v1: Some(
+                CodexThirdPartyHistoryProviderBucketMigration {
+                    completed_at: "2026-05-20T00:00:00Z".to_string(),
                     target_provider_id: "custom".to_string(),
-                    source_provider_ids: Vec::new(),
-                    migrated_jsonl_files: 5,
-                    migrated_state_rows: 7,
-                    codex_config_dir: None,
-                }),
-                ..LocalMigrations::default()
+                    source_provider_ids: vec!["rightcode".to_string()],
+                    migrated_jsonl_files: 2,
+                    migrated_state_rows: 3,
+                    scanned_history_files: true,
+                },
+            ),
+            codex_provider_template_v1: Some(CodexProviderTemplateMigration {
+                completed_at: "2026-05-20T00:01:00Z".to_string(),
+                migrated_provider_ids: vec!["legacy".to_string()],
             }),
-            ..AppSettings::default()
+            codex_official_history_unify_v1: Some(CodexOfficialHistoryUnifyMigration {
+                source_provider_ids: Vec::new(),
+                completed_at: "2026-06-12T00:00:00Z".to_string(),
+                target_provider_id: "custom".to_string(),
+                migrated_jsonl_files: 5,
+                migrated_state_rows: 7,
+                codex_config_dir: None,
+            }),
+            ..LocalMigrations::default()
         };
 
-        let incoming = AppSettings::default();
-        let merged = merge_settings_for_save(incoming, &existing);
-
-        let migration = merged
-            .local_migrations
-            .as_ref()
-            .and_then(|migrations| {
-                migrations
-                    .codex_third_party_history_provider_bucket_v1
-                    .as_ref()
-            })
-            .expect("local migration marker should be preserved");
-        assert_eq!(migration.target_provider_id, "custom");
-        assert_eq!(migration.migrated_jsonl_files, 2);
-        assert_eq!(migration.migrated_state_rows, 3);
-
-        let template_migration = merged
-            .local_migrations
-            .as_ref()
-            .and_then(|migrations| migrations.codex_provider_template_v1.as_ref())
-            .expect("template migration marker should be preserved");
-        assert_eq!(
-            template_migration.migrated_provider_ids,
-            vec!["legacy".to_string()]
-        );
-
-        let unify_migration = merged
-            .local_migrations
-            .as_ref()
-            .and_then(|migrations| migrations.codex_official_history_unify_v1.as_ref())
-            .expect("official unify migration marker should be preserved");
-        assert_eq!(unify_migration.migrated_jsonl_files, 5);
-        assert_eq!(unify_migration.migrated_state_rows, 7);
-    }
-
-    /// incoming 带有 local_migrations（哪怕是空的）也不能覆盖后端维护的标记。
-    #[test]
-    fn save_settings_should_keep_backend_migration_markers_over_incoming() {
         let existing = AppSettings {
-            local_migrations: Some(LocalMigrations {
-                codex_third_party_history_provider_bucket_v1: None,
-                codex_provider_template_v1: None,
-                codex_official_history_unify_v1: Some(CodexOfficialHistoryUnifyMigration {
-                    completed_at: "2026-06-12T00:00:00Z".to_string(),
-                    target_provider_id: "custom".to_string(),
-                    source_provider_ids: Vec::new(),
-                    migrated_jsonl_files: 1,
-                    migrated_state_rows: 2,
-                    codex_config_dir: None,
-                }),
-                ..LocalMigrations::default()
-            }),
+            local_migrations: Some(sample_migrations.clone()),
             ..AppSettings::default()
         };
+        // Both omitted and empty incoming `local_migrations` preserve backend markers.
+        for incoming_migrations in [None, Some(LocalMigrations::default())] {
+            let incoming = AppSettings {
+                local_migrations: incoming_migrations,
+                ..AppSettings::default()
+            };
+            let merged = merge_settings_for_save(incoming, &existing);
+            let m = merged.local_migrations.as_ref().unwrap();
+            assert!(m.codex_third_party_history_provider_bucket_v1.is_some());
+            assert!(m.codex_provider_template_v1.is_some());
+            assert!(m.codex_official_history_unify_v1.is_some());
+        }
 
-        let incoming = AppSettings {
-            local_migrations: Some(LocalMigrations::default()),
+        // Stale incoming markers cannot resurrect cleared backend markers.
+        let stale_incoming = AppSettings {
+            local_migrations: Some(sample_migrations),
             ..AppSettings::default()
         };
-        let merged = merge_settings_for_save(incoming, &existing);
-
-        assert!(merged
-            .local_migrations
-            .as_ref()
-            .and_then(|migrations| migrations.codex_official_history_unify_v1.as_ref())
-            .is_some());
+        assert!(
+            merge_settings_for_save(stale_incoming, &AppSettings::default())
+                .local_migrations
+                .is_none()
+        );
     }
 
     /// 后端清掉 marker 后（如关闭统一会话开关）、前端缓存刷新前的全量保存
@@ -948,7 +909,7 @@ fn sync_current_codex_provider_before_external_launch(
     crate::services::provider::ProviderService::sync_current_codex_provider_for_external_restart(
         state,
     )
-    .map_err(|err| format!("启动前写入当前 Codex 认证配置失败: {err}"))
+    .map_err(|err| format!("启动前同步 Codex 配置失败: {err}"))
 }
 
 #[cfg(target_os = "macos")]
@@ -2334,28 +2295,181 @@ fn windows_powershell_stdout(script: &str) -> Result<String, String> {
     })
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(target_os = "linux")]
+async fn restart_chatgpt_app_impl(
+    state: &crate::store::AppState,
+) -> Result<CodexAppRestartResult, String> {
+    let state = state.clone();
+    tauri::async_runtime::spawn_blocking(move || restart_chatgpt_or_codex_app_linux(&state))
+        .await
+        .map_err(|e| format!("重启 ChatGPT/Codex App 任务失败: {e}"))?
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 async fn restart_chatgpt_app_impl(
     _state: &crate::store::AppState,
 ) -> Result<CodexAppRestartResult, String> {
     Err("当前平台暂不支持自动重启 ChatGPT/Codex App".to_string())
 }
 
-/// 重启 VS Code，令其中的 Codex 扩展重新读取本机配置与认证数据。
-#[tauri::command]
-pub async fn restart_vscode() -> Result<CodexAppRestartResult, String> {
-    restart_vscode_impl().await
+#[cfg(target_os = "linux")]
+mod linux_desktop;
+
+#[cfg(target_os = "linux")]
+use linux_desktop::{
+    processes as linux_codex_app_processes, DesktopProcess as LinuxCodexAppProcess,
+};
+
+#[cfg(target_os = "linux")]
+fn restart_chatgpt_or_codex_app_linux(
+    state: &crate::store::AppState,
+) -> Result<CodexAppRestartResult, String> {
+    let running = linux_codex_app_processes()?;
+    let was_running = !running.is_empty();
+    let main = running.iter().find(|process| process.is_main);
+    let executable = main
+        .map(|process| process.executable.clone())
+        .or_else(linux_codex_app_executable)
+        .ok_or_else(|| {
+            "未能定位 Linux ChatGPT/Codex App 桌面程序，请先启动应用后重试。".to_string()
+        })?;
+    if executable.to_string_lossy().contains("/.mount_") {
+        return Err("暂不支持自动重启临时挂载的 AppImage，请手动重启应用。".to_string());
+    }
+    let mut command = std::process::Command::new(&executable);
+    if let Some(main) = main {
+        command.args(&main.args);
+        if let Some(cwd) = &main.cwd {
+            command.current_dir(cwd);
+        }
+    }
+
+    if was_running {
+        let mains: Vec<_> = running.iter().filter(|p| p.is_main).cloned().collect();
+        linux_signal_codex_app_processes(&mains, libc::SIGTERM)?;
+        if !linux_wait_for_codex_app_exit(std::time::Duration::from_secs(5))? {
+            linux_signal_codex_app_processes(&linux_codex_app_processes()?, libc::SIGTERM)?;
+            if !linux_wait_for_codex_app_exit(std::time::Duration::from_secs(5))? {
+                linux_signal_codex_app_processes(&linux_codex_app_processes()?, libc::SIGKILL)?;
+            }
+            if !linux_wait_for_codex_app_exit(std::time::Duration::from_secs(5))? {
+                return Err(
+                    "等待 Linux ChatGPT/Codex App 退出超时，请手动关闭应用后重试。".to_string(),
+                );
+            }
+        }
+    }
+
+    sync_current_codex_provider_before_external_launch(state)?;
+    let mut child = command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|err| format!("启动 Linux ChatGPT/Codex App 失败: {err}"))?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+
+    if !linux_wait_for_codex_app_start(&executable, std::time::Duration::from_secs(15))? {
+        return Err("等待 Linux ChatGPT/Codex App 启动超时".to_string());
+    }
+
+    Ok(CodexAppRestartResult {
+        was_running,
+        launched: true,
+        app_path: Some(executable.to_string_lossy().to_string()),
+        app_id: None,
+    })
 }
 
-#[cfg(target_os = "macos")]
-async fn restart_vscode_impl() -> Result<CodexAppRestartResult, String> {
-    tauri::async_runtime::spawn_blocking(restart_vscode_macos)
+#[cfg(target_os = "linux")]
+fn linux_codex_app_executable() -> Option<std::path::PathBuf> {
+    let candidates = [
+        "/usr/lib/chatgpt/ChatGPT",
+        "/usr/lib/codex/Codex",
+        "/opt/ChatGPT/ChatGPT",
+        "/opt/Codex/Codex",
+        "/usr/bin/chatgpt",
+        "/usr/bin/codex",
+        "/opt/ChatGPT/chatgpt",
+        "/opt/Codex/codex",
+    ];
+    candidates
+        .iter()
+        .map(std::path::PathBuf::from)
+        .filter_map(|path| path.canonicalize().ok())
+        .find(|path| linux_desktop::is_desktop_executable(path))
+}
+
+#[cfg(target_os = "linux")]
+fn linux_signal_codex_app_processes(
+    processes: &[LinuxCodexAppProcess],
+    signal: i32,
+) -> Result<(), String> {
+    for process in processes {
+        if !process.is_current() {
+            continue;
+        }
+        let result = unsafe { libc::kill(process.pid as libc::pid_t, signal) };
+        if result != 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH) {
+            return Err(format!(
+                "终止 Linux ChatGPT/Codex App 进程失败: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn linux_wait_for_codex_app_exit(timeout: std::time::Duration) -> Result<bool, String> {
+    let start = std::time::Instant::now();
+    while start.elapsed() < timeout {
+        if linux_codex_app_processes()?.is_empty() {
+            return Ok(true);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    Ok(false)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_wait_for_codex_app_start(
+    executable: &std::path::Path,
+    timeout: std::time::Duration,
+) -> Result<bool, String> {
+    let start = std::time::Instant::now();
+    while start.elapsed() < timeout {
+        if linux_codex_app_processes()?
+            .iter()
+            .any(|p| p.is_main && p.executable == executable)
+        {
+            return Ok(true);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    Ok(false)
+}
+
+/// 重启 VS Code，令其中的 Codex 扩展重新读取本机配置与认证数据。
+#[tauri::command]
+pub async fn restart_vscode(
+    state: tauri::State<'_, crate::store::AppState>,
+) -> Result<CodexAppRestartResult, String> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || restart_vscode_impl(&state))
         .await
         .map_err(|e| format!("重启 VS Code 任务失败: {e}"))?
 }
 
+fn sync_ix_before_vscode_launch(state: &crate::store::AppState) -> Result<(), String> {
+    crate::services::provider::ProviderService::sync_ix_for_vscode_restart(state)
+        .map_err(|err| format!("启动 VS Code 前同步 IX 配置失败: {err}"))
+}
+
 #[cfg(target_os = "macos")]
-fn restart_vscode_macos() -> Result<CodexAppRestartResult, String> {
+fn restart_vscode_impl(state: &crate::store::AppState) -> Result<CodexAppRestartResult, String> {
     let was_running = vscode_is_running().unwrap_or(false);
     if was_running {
         if let Err(err) = quit_vscode_macos() {
@@ -2379,6 +2493,7 @@ fn restart_vscode_macos() -> Result<CodexAppRestartResult, String> {
         }
     }
 
+    sync_ix_before_vscode_launch(state)?;
     let output = std::process::Command::new("open")
         .args(["-b", "com.microsoft.VSCode"])
         .output()
@@ -2444,14 +2559,7 @@ fn wait_for_vscode_macos_state(
 }
 
 #[cfg(target_os = "windows")]
-async fn restart_vscode_impl() -> Result<CodexAppRestartResult, String> {
-    tauri::async_runtime::spawn_blocking(restart_vscode_windows)
-        .await
-        .map_err(|e| format!("重启 VS Code 任务失败: {e}"))?
-}
-
-#[cfg(target_os = "windows")]
-fn restart_vscode_windows() -> Result<CodexAppRestartResult, String> {
+fn restart_vscode_impl(state: &crate::store::AppState) -> Result<CodexAppRestartResult, String> {
     let was_running = windows_process_exists_by_image("Code.exe").unwrap_or(false);
     if was_running {
         windows_command_status_detail("taskkill", &["/F", "/T", "/IM", "Code.exe"])
@@ -2465,6 +2573,7 @@ fn restart_vscode_windows() -> Result<CodexAppRestartResult, String> {
         }
     }
 
+    sync_ix_before_vscode_launch(state)?;
     let app_path = resolve_windows_vscode_path();
     match app_path.as_deref() {
         Some(path) => hidden_command(path)
@@ -2518,7 +2627,8 @@ fn resolve_windows_vscode_path() -> Option<std::path::PathBuf> {
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-async fn restart_vscode_impl() -> Result<CodexAppRestartResult, String> {
+fn restart_vscode_impl(state: &crate::store::AppState) -> Result<CodexAppRestartResult, String> {
+    sync_ix_before_vscode_launch(state)?;
     std::process::Command::new("code")
         .arg("--reuse-window")
         .spawn()

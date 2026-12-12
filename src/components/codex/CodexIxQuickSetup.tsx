@@ -1,3 +1,22 @@
+import { queryClient } from "@/lib/query/queryClient";
+import {
+  Popover,
+  PopoverAnchor,
+  PopoverContent,
+} from "@/components/ui/popover";
+import { useRef, useId } from "react";
+import { ChevronDown } from "lucide-react";
+import { createPortal } from "react-dom";
+import {
+  Select,
+  SelectTrigger,
+  SelectContent,
+  SelectItem,
+} from "@/components/ui/select";
+import { ask } from "@tauri-apps/plugin-dialog";
+import { fetchModelsForConfig } from "@/lib/api/model-fetch";
+import { parse, stringify } from "smol-toml";
+import { vscodeApi } from "@/lib/api/vscode";
 import ixCodexTemplate from "@/config/ixCodex.toml?raw";
 import { useCallback, useEffect, useState } from "react";
 import { Eye, EyeOff, KeyRound, Loader2, ShieldCheck } from "lucide-react";
@@ -19,7 +38,7 @@ import { TEMPLATE_TYPES } from "@/config/constants";
 import {
   extractCodexBaseUrl,
   extractCodexExperimentalBearerToken,
-} from "@/utils/providerConfigUtils";
+} from "@/utils/codexConfigUtils";
 
 const IX_CODE_BASE_URL = "https://code.gogoais.com";
 const IX_KEY_ENDPOINT = "https://x-api.gogoais.com/api/public/codex-key";
@@ -484,7 +503,7 @@ function resolveIxProviderName(
   return `codex-${fingerprintApiKey(apiKey)}`;
 }
 
-function isIxGogoaiProvider(provider: Provider | undefined): provider is Provider {
+function isIxGogoaiProvider(provider: Provider | undefined): boolean {
   if (!provider) return false;
   return (
     provider.meta?.providerType === "ix_gogoai" ||
@@ -511,16 +530,81 @@ function findIxProviderByApiKey(
   return undefined;
 }
 
-function createIxProvider(
+const fallbackModel = "gpt-6.2-sol";
+function isIxModel(id: unknown): id is string {
+  return (
+    typeof id === "string" &&
+    /^[a-zA-Z0-9._:/+-]{1,160}$/.test(id) &&
+    /(?:^|[-/:_.])(?:terra|sol|astra)(?:$|[-/:_.])/i.test(id)
+  );
+}
+const ixOrigin = /^https:\/\/(?:[a-z0-9-]+\.)+[a-z]{2,63}$/;
+const modelCacheMs = 5 * 60_000;
+const ixRoutesKey = ["ix", "routes"] as const;
+function getIxRoutes() {
+  return queryClient.fetchQuery({
+    queryKey: ixRoutesKey,
+    queryFn: fetchIxRoutes,
+    staleTime: 60_000,
+    retry: false,
+  });
+}
+async function fetchIxRoutes(): Promise<{
+  routes: string[];
+  defaultModel: string;
+}> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 6000);
+  try {
+    const response = await fetch(
+      "https://x-api.gogoais.com/api/public/codex-routes",
+      {
+        signal: controller.signal,
+        credentials: "omit",
+        cache: "no-store",
+        redirect: "error",
+      },
+    );
+    if (!response.ok) throw Error();
+    const data = await response.json();
+    if (!Array.isArray(data.routes)) throw Error();
+
+    return {
+      routes: data.routes
+        .filter((url: unknown) => typeof url === "string" && ixOrigin.test(url))
+        .slice(0, 20),
+      defaultModel: isIxModel(data.defaultModel)
+        ? data.defaultModel
+        : fallbackModel,
+    };
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+async function createIxProvider(
   apiKey: string,
   baseUrl: string,
   providerId: string,
   providerName: string,
   existingProvider?: Provider,
   metadata?: IxProviderMetadata,
-): Provider {
+): Promise<Provider> {
+  const ixDefaultModel = await getIxRoutes()
+    .then((data) => data.defaultModel)
+    .catch(
+      () => existingProvider?.settingsConfig.ixDefaultModel || fallbackModel,
+    );
   const usageScript = createIxUsageScript();
-  const config = buildCodexConfig(baseUrl, apiKey);
+  const parsed = parse(
+    existingProvider?.settingsConfig.config ||
+      buildCodexConfig(baseUrl, apiKey),
+  );
+  parsed.model = parsed.review_model =
+    existingProvider?.settingsConfig.ixModel || ixDefaultModel;
+  parsed.model_reasoning_effort =
+    existingProvider?.settingsConfig.ixEffort ?? "low";
+  const config = stringify(parsed);
   const keyFingerprint = fingerprintApiKey(apiKey);
 
   return {
@@ -532,6 +616,8 @@ function createIxProvider(
     icon: "default",
     iconColor: "#6B7280",
     settingsConfig: {
+      ...existingProvider?.settingsConfig,
+      ixDefaultModel,
       __ccSwitchProviderType: "ix_gogoai",
       apiKey,
       auth: {
@@ -648,18 +734,39 @@ function createIxUsageScript() {
 }
 
 interface CodexIxQuickSetupProps {
+  slot?: HTMLDivElement | null;
+  currentId: string;
+  onApplied: (selection?: { model: string; effort: string }) => void;
   providers: Record<string, Provider>;
   onConfigured?: () => void | Promise<void>;
 }
 
 export function CodexIxQuickSetup({
+  slot,
   providers,
+  currentId,
+  onApplied,
   onConfigured,
 }: CodexIxQuickSetupProps) {
+  const [applyingOfficial, setApplyingOfficial] = useState(false);
+  const active = providers[currentId];
+  async function applyOfficial() {
+    if (applyingOfficial || !active) return;
+    setApplyingOfficial(true);
+    try {
+      await providersApi.switch(active.id, "codex");
+      onApplied();
+      await onConfigured?.();
+    } catch {
+      toast.error("官方配置应用失败，请重试");
+    } finally {
+      setApplyingOfficial(false);
+    }
+  }
   const [credentials, setCredentials] = useState<IxSavedCredentials>(() =>
     loadIxSavedCredentials(),
   );
-  const [entryMode, setEntryMode] = useState<"account" | "apiKey">("account");
+  const [entryMode, setEntryMode] = useState<"account" | "apiKey">("apiKey");
   const [showPassword, setShowPassword] = useState(false);
   const [credentialsSaveStatus, setCredentialsSaveStatus] = useState<
     "saved" | "saving" | "failed"
@@ -768,7 +875,7 @@ export function CodexIxQuickSetup({
           extraQuota: result.extraQuota,
         },
       );
-      const provider = createIxProvider(
+      const provider = await createIxProvider(
         result.apiKey,
         result.baseUrl,
         providerId,
@@ -789,6 +896,7 @@ export function CodexIxQuickSetup({
         await providersApi.add(provider, "codex");
       }
       await providersApi.switch(providerId, "codex");
+      onApplied();
 
       toast.success(`已获取并配置 ${providerName}，用量查询已启用`);
       await onConfigured?.();
@@ -804,7 +912,7 @@ export function CodexIxQuickSetup({
     } finally {
       setIsLoading(false);
     }
-  }, [account, password, providers, onConfigured]);
+  }, [account, password, providers, onConfigured, onApplied]);
 
   const handleApplyRelayKey = useCallback(async () => {
     const normalizedApiKey = relayApiKey.trim();
@@ -822,7 +930,7 @@ export function CodexIxQuickSetup({
         normalizedApiKey,
         existingMatch?.provider,
       );
-      const provider = createIxProvider(
+      const provider = await createIxProvider(
         normalizedApiKey,
         codexOpenaiBaseUrl(IX_CODE_BASE_URL),
         providerId,
@@ -837,6 +945,7 @@ export function CodexIxQuickSetup({
         await providersApi.add(provider, "codex");
       }
       await providersApi.switch(providerId, "codex");
+      onApplied();
 
       setRelayApiKey("");
       toast.success(`中转 API Key 已写入 ${providerName} 并生效`);
@@ -853,7 +962,7 @@ export function CodexIxQuickSetup({
     } finally {
       setIsApplyingRelayKey(false);
     }
-  }, [relayApiKey, providers, onConfigured]);
+  }, [relayApiKey, providers, onConfigured, onApplied]);
 
   return (
     <div className="mt-5 space-y-3 px-6">
@@ -862,152 +971,764 @@ export function CodexIxQuickSetup({
         IX Codex 快速配置
       </div>
       <div className="space-y-3">
-        <PageTabs aria-label="IX 配置方式" value={entryMode} onValueChange={setEntryMode} items={[{ value: "account", label: "账号密码" }, { value: "apiKey", label: "中转 API Key" }]} />
+        {slot &&
+          active &&
+          !isIxGogoaiProvider(active) &&
+          (active.category === "official" ||
+            (!active.settingsConfig?.auth?.OPENAI_API_KEY &&
+              !extractCodexExperimentalBearerToken(
+                active.settingsConfig?.config || "",
+              ))) &&
+          createPortal(
+            <div className="flex justify-end border-t border-border py-3">
+              <Button
+                size="sm"
+                disabled={applyingOfficial}
+                onClick={applyOfficial}
+              >
+                {applyingOfficial ? "应用中…" : "应用配置"}
+              </Button>
+            </div>,
+            slot,
+          )}
+        {isIxGogoaiProvider(providers[currentId]) &&
+          mountConnection(
+            <IxConnection
+              key={JSON.stringify([
+                currentId,
+                fingerprintApiKey(resolveIxProviderApiKey(active) || ""),
+                active.settingsConfig.ixModel,
+                active.settingsConfig.ixEffort,
+              ])}
+              provider={providers[currentId]}
+              onApplied={onApplied}
+              onConfigured={onConfigured}
+            />,
+            slot,
+          )}
+        <PageTabs
+          aria-label="IX 配置方式"
+          value={entryMode}
+          onValueChange={setEntryMode}
+          items={[
+            { value: "apiKey", label: "中转 API Key" },
+            { value: "account", label: "账号密码" },
+          ]}
+        />
 
-        {entryMode === "account" && <div className="mt-0 space-y-2">
-          <div className="grid grid-cols-1 gap-3 md:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] md:items-end">
-            <div className="space-y-1.5">
-              <Label htmlFor="ix-account">IX 账号</Label>
-              <Input
-                id="ix-account"
-                value={account}
-                onChange={(event) =>
-                  setCredentials((current) => ({
-                    ...current,
-                    account: event.target.value,
-                  }))
-                }
-                placeholder="请输入账号"
-                autoComplete="username"
-              />
-            </div>
-            <div className="space-y-1.5">
-              <Label htmlFor="ix-password">密码</Label>
-              <div className="relative">
+        {entryMode === "account" && (
+          <div className="mt-0 space-y-2">
+            <div className="grid grid-cols-1 gap-3 md:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] md:items-end">
+              <div className="space-y-1.5">
+                <Label htmlFor="ix-account">IX 账号</Label>
                 <Input
-                  id="ix-password"
-                  type={showPassword ? "text" : "password"}
-                  value={password}
+                  id="ix-account"
+                  value={account}
                   onChange={(event) =>
                     setCredentials((current) => ({
                       ...current,
-                      password: event.target.value,
+                      account: event.target.value,
                     }))
                   }
-                  placeholder="请输入密码"
-                  autoComplete="current-password"
-                  className="pr-10"
+                  placeholder="请输入账号"
+                  autoComplete="username"
+                />
+              </div>
+              <div className="space-y-1.5">
+                <Label htmlFor="ix-password">密码</Label>
+                <div className="relative">
+                  <Input
+                    id="ix-password"
+                    type={showPassword ? "text" : "password"}
+                    value={password}
+                    onChange={(event) =>
+                      setCredentials((current) => ({
+                        ...current,
+                        password: event.target.value,
+                      }))
+                    }
+                    placeholder="请输入密码"
+                    autoComplete="current-password"
+                    className="pr-10"
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter") {
+                        event.preventDefault();
+                        void handleSetup();
+                      }
+                    }}
+                  />
+                  <TooltipProvider delayDuration={300}>
+                    <Tooltip>
+                      <TooltipTrigger asChild>
+                        <button
+                          type="button"
+                          onClick={() => setShowPassword((value) => !value)}
+                          className="absolute inset-y-0 right-0 flex w-10 items-center justify-center rounded-r-md text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                          aria-label={showPassword ? "隐藏密码" : "显示密码"}
+                          title={showPassword ? "隐藏密码" : "显示密码"}
+                        >
+                          {showPassword ? (
+                            <EyeOff className="h-4 w-4" />
+                          ) : (
+                            <Eye className="h-4 w-4" />
+                          )}
+                        </button>
+                      </TooltipTrigger>
+                      <TooltipContent side="bottom">
+                        {showPassword ? "隐藏已保存密码" : "查看已保存密码"}
+                      </TooltipContent>
+                    </Tooltip>
+                  </TooltipProvider>
+                </div>
+              </div>
+              <TooltipProvider delayDuration={300}>
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <Button
+                      type="button"
+                      onClick={() => void handleSetup()}
+                      disabled={isLoading}
+                      aria-label="获取 API Key 并配置 IX Codex"
+                      className="gap-1.5 whitespace-nowrap"
+                    >
+                      {isLoading ? (
+                        <Loader2 className="h-4 w-4 animate-spin" />
+                      ) : (
+                        <KeyRound className="h-4 w-4" />
+                      )}
+                      直接获取
+                    </Button>
+                  </TooltipTrigger>
+                  <TooltipContent side="bottom">
+                    获取 Key 并切换对应 IX Codex 环境
+                  </TooltipContent>
+                </Tooltip>
+              </TooltipProvider>
+            </div>
+            <p className="text-xs text-muted-foreground">
+              账号密码会自动保存在本机；获取后自动配置对应 IX Codex 环境、切换到
+              https://code.gogoais.com/v1，并自动启用用量查询。
+              {credentialsSaveMessage}
+            </p>
+          </div>
+        )}
+
+        {entryMode === "apiKey" && (
+          <div className="mt-0 space-y-2">
+            <div className="grid grid-cols-1 gap-3 md:grid-cols-[minmax(0,1fr)_auto] md:items-end">
+              <div className="space-y-1.5">
+                <Label htmlFor="ix-relay-api-key">中转 API Key</Label>
+                <Input
+                  id="ix-relay-api-key"
+                  type="password"
+                  value={relayApiKey}
+                  onChange={(event) => setRelayApiKey(event.target.value)}
+                  placeholder="sk-..."
+                  autoComplete="off"
                   onKeyDown={(event) => {
                     if (event.key === "Enter") {
                       event.preventDefault();
-                      void handleSetup();
+                      void handleApplyRelayKey();
                     }
                   }}
                 />
-                <TooltipProvider delayDuration={300}>
-                  <Tooltip>
-                    <TooltipTrigger asChild>
-                      <button
-                        type="button"
-                        onClick={() => setShowPassword((value) => !value)}
-                        className="absolute inset-y-0 right-0 flex w-10 items-center justify-center rounded-r-md text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                        aria-label={showPassword ? "隐藏密码" : "显示密码"}
-                        title={showPassword ? "隐藏密码" : "显示密码"}
-                      >
-                        {showPassword ? (
-                          <EyeOff className="h-4 w-4" />
-                        ) : (
-                          <Eye className="h-4 w-4" />
-                        )}
-                      </button>
-                    </TooltipTrigger>
-                    <TooltipContent side="bottom">
-                      {showPassword ? "隐藏已保存密码" : "查看已保存密码"}
-                    </TooltipContent>
-                  </Tooltip>
-                </TooltipProvider>
               </div>
+              <TooltipProvider delayDuration={300}>
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <Button
+                      type="button"
+                      onClick={() => void handleApplyRelayKey()}
+                      disabled={isApplyingRelayKey}
+                      aria-label="写入中转 API Key 并立即生效"
+                      className="gap-1.5 whitespace-nowrap"
+                    >
+                      {isApplyingRelayKey ? (
+                        <Loader2 className="h-4 w-4 animate-spin" />
+                      ) : (
+                        <ShieldCheck className="h-4 w-4" />
+                      )}
+                      直接生效
+                    </Button>
+                  </TooltipTrigger>
+                  <TooltipContent side="bottom">
+                    写入 Key 并切换对应 IX Codex 环境
+                  </TooltipContent>
+                </Tooltip>
+              </TooltipProvider>
             </div>
-            <TooltipProvider delayDuration={300}>
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <Button
-                    type="button"
-                    onClick={() => void handleSetup()}
-                    disabled={isLoading}
-                    aria-label="获取 API Key 并配置 IX Codex"
-                    className="gap-1.5 whitespace-nowrap"
-                  >
-                    {isLoading ? (
-                      <Loader2 className="h-4 w-4 animate-spin" />
-                    ) : (
-                      <KeyRound className="h-4 w-4" />
-                    )}
-                    直接获取
-                  </Button>
-                </TooltipTrigger>
-                <TooltipContent side="bottom">
-                  获取 Key 并切换对应 IX Codex 环境
-                </TooltipContent>
-              </Tooltip>
-            </TooltipProvider>
+            <p className="text-xs text-muted-foreground">
+              使用同一个中转地址 https://code.gogoais.com/v1；保存后会立即切换到
+              对应 IX Codex 环境。
+            </p>
           </div>
-          <p className="text-xs text-muted-foreground">
-            账号密码会自动保存在本机；获取后自动配置对应 IX Codex 环境、切换到
-            https://code.gogoais.com/v1，并自动启用用量查询。
-            {credentialsSaveMessage}
-          </p>
-        </div>}
-
-        {entryMode === "apiKey" && <div className="mt-0 space-y-2">
-          <div className="grid grid-cols-1 gap-3 md:grid-cols-[minmax(0,1fr)_auto] md:items-end">
-            <div className="space-y-1.5">
-              <Label htmlFor="ix-relay-api-key">中转 API Key</Label>
-              <Input
-                id="ix-relay-api-key"
-                type="password"
-                value={relayApiKey}
-                onChange={(event) => setRelayApiKey(event.target.value)}
-                placeholder="sk-..."
-                autoComplete="off"
-                onKeyDown={(event) => {
-                  if (event.key === "Enter") {
-                    event.preventDefault();
-                    void handleApplyRelayKey();
-                  }
-                }}
-              />
-            </div>
-            <TooltipProvider delayDuration={300}>
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <Button
-                    type="button"
-                    onClick={() => void handleApplyRelayKey()}
-                    disabled={isApplyingRelayKey}
-                    aria-label="写入中转 API Key 并立即生效"
-                    className="gap-1.5 whitespace-nowrap"
-                  >
-                    {isApplyingRelayKey ? (
-                      <Loader2 className="h-4 w-4 animate-spin" />
-                    ) : (
-                      <ShieldCheck className="h-4 w-4" />
-                    )}
-                    直接生效
-                  </Button>
-                </TooltipTrigger>
-                <TooltipContent side="bottom">
-                  写入 Key 并切换对应 IX Codex 环境
-                </TooltipContent>
-              </Tooltip>
-            </TooltipProvider>
-          </div>
-          <p className="text-xs text-muted-foreground">
-            使用同一个中转地址 https://code.gogoais.com/v1；保存后会立即切换到
-            对应 IX Codex 环境。
-          </p>
-        </div>}
+        )}
       </div>
     </div>
+  );
+}
+
+function mountConnection(
+  element: React.ReactElement,
+  slot?: HTMLDivElement | null,
+) {
+  return slot ? createPortal(element, slot) : element;
+}
+
+function ixCatalogKey(providerId: string, key: string, origin: string) {
+  return ["ix", "models", providerId, fingerprintApiKey(key), origin] as const;
+}
+function loadIxModels(providerId: string, key: string, origin: string) {
+  const base = origin + "/v1";
+  return queryClient.fetchQuery({
+    queryKey: ixCatalogKey(providerId, key, origin),
+    staleTime: modelCacheMs,
+    gcTime: 1_800_000,
+    retry: false,
+    queryFn: async () => {
+      const list = await fetchModelsForConfig(
+        base,
+        key,
+        false,
+        base + "/models",
+      );
+      const ids = Array.from(
+        new Set(list.map((item) => item.id).filter(isIxModel)),
+      );
+      if (!ids.length) throw Error();
+      return ids;
+    },
+  });
+}
+
+function IxConnection({
+  provider,
+  onConfigured,
+  onApplied,
+}: Pick<CodexIxQuickSetupProps, "onConfigured" | "onApplied"> & {
+  provider: Provider;
+}) {
+  const key = resolveIxProviderApiKey(provider);
+  const saved =
+    extractCodexBaseUrl(provider.settingsConfig.config)?.replace(
+      /\/v1\/?$/,
+      "",
+    ) || IX_CODE_BASE_URL;
+  const [origin, setOrigin] = useState(saved);
+  const [routes, setRoutes] = useState<string[]>(
+    () =>
+      queryClient.getQueryData<{ routes: string[] }>(ixRoutesKey)?.routes ?? [],
+  );
+  const [defaultModel, setDefaultModel] = useState<string>(
+    isIxModel(provider.settingsConfig.ixDefaultModel)
+      ? provider.settingsConfig.ixDefaultModel
+      : fallbackModel,
+  );
+  const [override, setModel] = useState<string | undefined>(
+    isIxModel(provider.settingsConfig.ixModel)
+      ? provider.settingsConfig.ixModel
+      : undefined,
+  );
+  const model = override ?? defaultModel;
+  const [effort, setEffort] = useState<string>(
+    provider.settingsConfig.ixEffort ?? "low",
+  );
+  const [models, setModels] = useState<string[]>([]);
+  const savedIds: string[] = (
+    provider.settingsConfig.modelCatalog?.models ?? []
+  )
+    .map((row: { model: string }) => row.model)
+    .filter(isIxModel);
+  const additions = models.filter((id) => !savedIds.includes(id));
+  const availableModels = Array.from(
+    new Set<string>([
+      model,
+      defaultModel,
+      ...models,
+      ...(origin === saved ? savedIds : []),
+    ]),
+  );
+  const [busy, setBusy] = useState(false);
+  const [offline, setOffline] = useState(false);
+  const routeVersion = useRef(0);
+  const refresh = useCallback(async () => {
+    const version = ++routeVersion.current;
+    try {
+      const data = await getIxRoutes();
+      if (version !== routeVersion.current) return;
+      setRoutes(data.routes);
+      setDefaultModel(data.defaultModel);
+      setOffline(false);
+      return data.routes;
+    } catch {
+      if (version === routeVersion.current) setOffline(true);
+    }
+  }, []);
+  useEffect(() => {
+    void refresh();
+  }, [refresh]);
+  const [testing, setTesting] = useState(false);
+  const [results, setResults] = useState<
+    Record<string, { label: string; color: string }>
+  >({});
+  const choices = Array.from(
+    new Set([IX_CODE_BASE_URL, saved, origin, ...routes]),
+  );
+  async function testRoutes() {
+    if (testing) return;
+    setTesting(true);
+
+    try {
+      const fresh = await refresh();
+      await Promise.all(
+        Array.from(
+          new Set([IX_CODE_BASE_URL, saved, origin, ...(fresh ?? routes)]),
+        )
+          .filter((url) => ixOrigin.test(url))
+          .map(async (url) => {
+            const [row] = await queryClient
+              .fetchQuery({
+                queryKey: ["ix", "latency", url],
+                staleTime: 30_000,
+                retry: false,
+                queryFn: () =>
+                  vscodeApi.testApiEndpoints([url + "/v1/models"], {
+                    timeoutSecs: 4,
+                  }),
+              })
+              .catch(() => []);
+            const ms = row?.latency,
+              status = row?.status;
+            const ok =
+              ms != null &&
+              (status === 401 ||
+                (status != null && status >= 200 && status < 300));
+            const color = !ok
+              ? "bg-red-500"
+              : (ms ?? Infinity) < 500
+                ? "bg-emerald-500"
+                : "bg-amber-500";
+            const label =
+              ms == null
+                ? row?.error?.includes("超时")
+                  ? "超时"
+                  : "连接失败"
+                : (ok
+                    ? status === 401
+                      ? "需认证 · "
+                      : ""
+                    : "HTTP " + status + " · ") +
+                  ms +
+                  " ms";
+            setResults((old) => ({ ...old, [url]: { color, label } }));
+          }),
+      );
+    } finally {
+      setTesting(false);
+    }
+  }
+  function indicator(url: string) {
+    const result = results[url];
+    return (
+      <span className="flex min-w-0 items-center gap-2">
+        <span
+          className={
+            "size-2 shrink-0 rounded-full " + (result?.color ?? "bg-zinc-400")
+          }
+        />
+        <span className="truncate">{url.replace(/^https:\/\//, "")}</span>
+        <span className="ml-auto whitespace-nowrap text-xs">
+          {result?.label ?? (testing ? "测速中…" : "")}
+        </span>
+      </span>
+    );
+  }
+  const [loading, setLoading] = useState(false);
+  const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState<string | null>(null);
+  const [cursor, setCursor] = useState(-1);
+  const request = useRef(0);
+  const anchor = useRef<HTMLDivElement>(null);
+  const input = useRef<HTMLInputElement>(null);
+  const listId = useId();
+  const term = query?.trim() ?? "";
+  const filtered = availableModels.filter((id) =>
+    id.toLowerCase().includes(term.toLowerCase()),
+  );
+  const custom = isIxModel(term) && !filtered.includes(term);
+  const options = custom ? [...filtered, term] : filtered;
+  function toggle(next: boolean) {
+    if (next && !open && !loading) void run(false);
+    if (!next) {
+      setQuery(null);
+      setCursor(-1);
+    }
+    setOpen(next);
+  }
+  function choose(id: string) {
+    setModel(id);
+    toggle(false);
+  }
+  function commitTypedModel() {
+    if (
+      isIxModel(term) &&
+      (availableModels.includes(term) || term.includes("-"))
+    ) {
+      setModel(term);
+    }
+  }
+  // Never send a key to an unconfirmed dropdown selection.
+  useEffect(() => {
+    if (!key || origin !== saved || !ixOrigin.test(saved)) return;
+    let disposed = false;
+    const check = () => {
+      if (document.hidden) return;
+      const before = request.current;
+      void loadIxModels(provider.id, key, saved)
+        .then((ids) => {
+          if (!disposed && before === request.current) setModels(ids);
+        })
+        .catch(() => {
+          /* Keep the saved list during background outages. */
+        });
+    };
+    check();
+    const timer = window.setInterval(check, 600_000);
+    document.addEventListener("visibilitychange", check);
+    return () => {
+      disposed = true;
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", check);
+    };
+  }, [key, origin, saved, provider.id]);
+  if (!key) return null;
+  const base = origin + "/v1";
+  async function run(apply: boolean) {
+    if (!key || busy) return;
+    const catalogKey = ixCatalogKey(provider.id, key, origin);
+    if (!apply) {
+      const cached = queryClient.getQueryState<string[]>(catalogKey);
+      if (cached?.data) {
+        setModels(cached.data);
+        if (
+          !cached.isInvalidated &&
+          Date.now() - cached.dataUpdatedAt < modelCacheMs
+        )
+          return;
+      }
+    }
+    const seq = ++request.current;
+    const id = model.trim();
+    if (apply && !/^[a-zA-Z0-9._:/+-]{1,160}$/.test(id)) {
+      toast.error("请填写有效的模型 ID");
+      return;
+    }
+    if (
+      origin !== IX_CODE_BASE_URL &&
+      origin !== saved &&
+      !(await ask(
+        "此线路将接收当前 API Key 和模型请求，确认信任 " + origin + "？",
+        { kind: "warning" },
+      ))
+    )
+      return;
+    if (seq !== request.current) return;
+    if (apply) setBusy(true);
+    else setLoading(true);
+    try {
+      if (!apply) {
+        const ids = await loadIxModels(provider.id, key, origin);
+        if (seq === request.current) {
+          setModels(ids);
+          setCursor(-1);
+        }
+        return;
+      }
+      const settings = { ...provider.settingsConfig };
+      const config = parse(settings.config || buildCodexConfig(base, key));
+      const tables = config.model_providers as Record<
+        string,
+        Record<string, unknown>
+      >;
+      const table = tables[String(config.model_provider)];
+      table.base_url = base;
+      table.model_catalog_url = base + "/models";
+      table.experimental_bearer_token = key;
+      settings.ixEffort = effort;
+      delete settings.ixLockSelection;
+      config.model_reasoning_effort = effort;
+      config.model = id;
+      config.review_model = id;
+      settings.config = stringify(config);
+      settings.ixDefaultModel = defaultModel;
+      if (override === undefined) delete settings.ixModel;
+      else settings.ixModel = id;
+      const previous = (settings.modelCatalog?.models ?? []).filter(
+        (row: { model: string }) => isIxModel(row.model),
+      );
+      // Share an in-flight discovery request instead of publishing a catalogue
+      // containing only the typed model while the first list is still loading.
+      const discovered =
+        !models.length &&
+        (savedIds.length < 2 || origin !== saved) &&
+        ixOrigin.test(origin)
+          ? await loadIxModels(provider.id, key, origin).catch(() => [])
+          : models;
+      const rows = discovered.length
+        ? Array.from(
+            new Set([...discovered, ...(origin === saved ? savedIds : [])]),
+          ).map(
+            (model) =>
+              previous.find(
+                (row: { model: string }) => row.model === model,
+              ) ?? { model },
+          )
+        : previous;
+      if (rows.length)
+        settings.modelCatalog = {
+          ...settings.modelCatalog,
+          models: [
+            previous.find((row: { model: string }) => row.model === id) ?? {
+              model: id,
+            },
+            ...rows.filter((row: { model: string }) => row.model !== id),
+          ],
+        };
+      await providersApi.update(
+        { ...provider, websiteUrl: origin, settingsConfig: settings },
+        "codex",
+        provider.id,
+      );
+      await providersApi.switch(provider.id, "codex");
+      onApplied({ model: id, effort });
+      await onConfigured?.();
+    } catch (error) {
+      if (seq !== request.current) return;
+      if (
+        apply &&
+        String(error).includes("profile") &&
+        String(error).includes("model")
+      ) {
+        toast.error(
+          "当前 Codex profile 覆盖了模型配置，请检查 config.toml 的 [profiles] 设置。",
+        );
+        return;
+      }
+      toast.error(
+        apply
+          ? "配置未完成，请核对当前供应商并重试"
+          : "无法获取模型，请检查线路或手动填写模型 ID",
+      );
+    } finally {
+      if (apply) setBusy(false);
+      else if (seq === request.current) setLoading(false);
+    }
+  }
+  return (
+    <fieldset
+      disabled={busy}
+      className="min-w-0 space-y-2 border-t border-border py-3 text-xs"
+    >
+      <legend className="sr-only">当前配置 · {provider.name}</legend>
+      <div className="flex flex-wrap items-end gap-2">
+        <div className="min-w-0 grow basis-60">
+          线路
+          <Select
+            disabled={busy}
+            value={origin}
+            onOpenChange={(open) => {
+              if (open) void testRoutes();
+            }}
+            onValueChange={(value) => {
+              request.current++;
+              setLoading(false);
+              toggle(false);
+              setOrigin(value);
+              setModels([]);
+            }}
+          >
+            <SelectTrigger aria-label="线路" className="mt-1 h-8 text-xs">
+              {indicator(origin)}
+            </SelectTrigger>
+            <SelectContent>
+              {choices.map((url) => (
+                <SelectItem value={url} key={url} textValue={url}>
+                  {indicator(url)}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </div>
+        <div className="min-w-40 flex-1">
+          模型 ID
+          <Popover open={open} onOpenChange={toggle}>
+            <PopoverAnchor asChild>
+              <div className="relative mt-1" ref={anchor}>
+                <Input
+                  ref={input}
+                  role="combobox"
+                  aria-label="模型 ID"
+                  aria-expanded={open}
+                  aria-controls={listId}
+                  aria-autocomplete="list"
+                  aria-activedescendant={
+                    open && cursor >= 0 ? listId + "-" + cursor : undefined
+                  }
+                  className="h-8 pr-8"
+                  value={query ?? model}
+                  placeholder={defaultModel}
+                  onFocus={(e) => e.target.select()}
+                  onClick={() => {
+                    if (!open) {
+                      input.current?.select();
+                      toggle(true);
+                    }
+                  }}
+                  onChange={(e) => {
+                    setQuery(e.target.value);
+                    setCursor(-1);
+                    if (!open) toggle(true);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.nativeEvent.isComposing) return;
+                    if (e.key === "Escape" && open) {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      toggle(false);
+                    }
+                    if (e.key === "Tab") {
+                      commitTypedModel();
+                      toggle(false);
+                    }
+                    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+                      e.preventDefault();
+                      if (!open) toggle(true);
+                      const next =
+                        e.key === "ArrowDown"
+                          ? Math.min(options.length - 1, cursor + 1)
+                          : Math.max(0, cursor - 1);
+                      setCursor(next);
+                      document
+                        .getElementById(listId + "-" + next)
+                        ?.scrollIntoView({ block: "nearest" });
+                    }
+                    if (e.key === "Enter" && open) {
+                      e.preventDefault();
+                      const id =
+                        options[cursor] ??
+                        (options.includes(term) ? term : options[0]);
+                      if (id) choose(id);
+                    }
+                  }}
+                />
+                <button
+                  type="button"
+                  tabIndex={-1}
+                  aria-label="选择模型"
+                  title="选择模型"
+                  className="absolute right-0 top-0 grid size-8 place-items-center"
+                  onClick={() => {
+                    input.current?.focus();
+                    input.current?.select();
+                    toggle(!open);
+                  }}
+                >
+                  {loading ? (
+                    <Loader2 className="size-4 animate-spin" />
+                  ) : (
+                    <ChevronDown size={15} />
+                  )}
+                </button>
+              </div>
+            </PopoverAnchor>
+            <PopoverContent
+              className="w-[var(--radix-popover-trigger-width)] min-w-52 max-h-64 overflow-y-auto p-1 text-xs"
+              onOpenAutoFocus={(e) => e.preventDefault()}
+              onCloseAutoFocus={(e) => e.preventDefault()}
+              onInteractOutside={(e) => {
+                if (anchor.current?.contains(e.target as Node)) {
+                  e.preventDefault();
+                } else {
+                  commitTypedModel();
+                }
+              }}
+            >
+              <div
+                role="listbox"
+                id={listId}
+                aria-label="可选模型"
+                aria-busy={loading}
+              >
+                {options.map((id, index) => (
+                  <button
+                    type="button"
+                    tabIndex={-1}
+                    role="option"
+                    key={id}
+                    id={listId + "-" + index}
+                    aria-selected={id === model}
+                    className={
+                      "block w-full rounded px-2 py-2 text-left break-all hover:bg-accent " +
+                      (index === cursor
+                        ? "bg-accent"
+                        : id === model
+                          ? "text-primary"
+                          : "")
+                    }
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => choose(id)}
+                  >
+                    {index === filtered.length ? "使用自定义 ID · " : ""}
+                    {id}
+                    {id === defaultModel ? " · 默认" : ""}
+                  </button>
+                ))}
+              </div>
+              {!options.length && (
+                <p className="p-2 text-muted-foreground">
+                  {loading ? "正在获取模型…" : "没有匹配的模型"}
+                </p>
+              )}
+            </PopoverContent>
+          </Popover>
+        </div>
+        <label className="min-w-28">
+          推理强度
+          <select
+            className="mt-1 block h-8 w-full rounded border bg-background px-2"
+            value={effort}
+            onChange={(event) => setEffort(event.target.value)}
+          >
+            <option value="low">轻度 · low</option>
+            <option value="medium">中等 · medium</option>
+            <option value="high">高 · high</option>
+            <option value="xhigh">极高 · xhigh</option>
+          </select>
+        </label>
+        <Button size="sm" disabled={loading} onClick={() => void run(true)}>
+          应用配置
+        </Button>
+      </div>
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-muted-foreground">
+        {additions.length > 0 && (
+          <span role="status" className="break-all text-sky-700 dark:text-sky-300">
+            {savedIds.length ? "发现新模型" : "可同步模型"} ·{" "}
+            {additions.join("、")}
+          </span>
+        )}
+        {override !== undefined && (
+          <button
+            type="button"
+            className="text-primary"
+            onClick={() => setModel(undefined)}
+          >
+            恢复默认模型 · {defaultModel}
+          </button>
+        )}
+      </div>
+      {offline && (
+        <p role="status">备用线路暂时无法刷新，仍可使用默认线路或当前线路。</p>
+      )}
+    </fieldset>
   );
 }

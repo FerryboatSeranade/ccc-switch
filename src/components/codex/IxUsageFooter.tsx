@@ -1,12 +1,13 @@
+import { settingsApi } from "@/lib/api/settings";
 import React from "react";
-import { RefreshCw, AlertCircle, Clock, Copy } from "lucide-react";
+import { RefreshCw, AlertCircle, Clock, Copy, ExternalLink } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { toast } from "@/lib/toast";
 import { type AppId } from "@/lib/api";
 import { useUsageQuery } from "@/lib/query/queries";
 import { UsageData, Provider } from "@/types";
 import { copyText } from "@/lib/clipboard";
-import { extractCodexExperimentalBearerToken } from "@/utils/providerConfigUtils";
+import { extractCodexExperimentalBearerToken } from "@/utils/codexConfigUtils";
 import { appHas } from "@/config/appSpecs";
 const isAdditiveAppId = (app: AppId) => appHas(app, "additive");
 
@@ -182,6 +183,30 @@ function resolveProviderApiKey(provider: Provider): string {
   return "";
 }
 
+function UsageLookup({provider}: {provider: Provider}) {
+  const key = resolveProviderApiKey(provider);
+  if (!key) return null;
+  return (
+    <button
+      type="button"
+      className="inline-flex shrink-0 items-center gap-1 rounded-md bg-blue-600 px-2 py-1 text-xs font-medium text-white transition-colors hover:bg-blue-700 focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-2"
+      title="在 Code Gateway 查询此 Key 的用量明细"
+      onClick={async (event) => {
+        event.stopPropagation();
+        try {
+          const url = new URL("https://code.gogoais.com/usage/lookup");
+          url.hash = new URLSearchParams({ apikey: key }).toString();
+          await settingsApi.openExternal(url.href);
+        } catch {
+          toast.error("无法打开用量明细，请稍后重试");
+        }
+      }}
+    >
+      查看明细 <ExternalLink size={13} />
+    </button>
+  );
+}
+
 const UsageFooter: React.FC<UsageFooterProps> = ({
   provider,
   providerId,
@@ -239,6 +264,7 @@ const UsageFooter: React.FC<UsageFooterProps> = ({
             <AlertCircle size={12} />
             <span>{t("usage.queryFailed")}</span>
           </div>
+          <UsageLookup provider={provider} />
           <button
             onClick={() => refetch()}
             disabled={loading}
@@ -259,6 +285,7 @@ const UsageFooter: React.FC<UsageFooterProps> = ({
             <span>{usage?.error || t("usage.queryFailed")}</span>
           </div>
 
+          <UsageLookup provider={provider} />
           {/* 刷新按钮 */}
           <button
             onClick={() => refetch()}
@@ -362,6 +389,7 @@ const IxGogoaiUsageTable: React.FC<{
         <div className="mb-2 flex items-center justify-between gap-3">
           <div className="flex items-center gap-2 text-muted-foreground">
             <span className="font-medium text-foreground">IX 用量</span>
+            <UsageLookup provider={provider} />
             <span className="tabular-nums">
               {meta.startDate || "-"} ~ {meta.endDate || "-"}
             </span>
