@@ -56,11 +56,12 @@ jobs:
           if [ -d "$HOME/.cargo/bin" ]; then
             echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           fi
+          echo "RUSTUP_TOOLCHAIN=stable" >> "$GITHUB_ENV"
           if [ "${RUNNER_ENVIRONMENT:-}" = "self-hosted" ]; then
-            mkdir -p "$HOME/codexswitch-release-cache/target"
-            echo "CARGO_TARGET_DIR=$HOME/codexswitch-release-cache/target" >> "$GITHUB_ENV"
+            mkdir -p "$HOME/codexswitch-release-cache/target-stable"
+            echo "CARGO_TARGET_DIR=$HOME/codexswitch-release-cache/target-stable" >> "$GITHUB_ENV"
           fi
-          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          rustup target add --toolchain stable aarch64-apple-darwin x86_64-apple-darwin
 
       - name: Install Linux system deps
         if: runner.os == 'Linux'
@@ -751,7 +752,7 @@ jobs:
 
             Claude Code / Codex / Gemini CLI 供应商切换工具
 
-            ${{ github.ref_name == 'v4.0.55' && '本版整合上游 CC Switch 4.0.52（包含官方多账号独立卡片、会话大纲章节视图、代理与额度统计修复等），并修复 IX 直连模型目录问题：完整保留 Terra / Sol / Astra 全部 9 个模型，支持在 ChatGPT 内自由切换，同时准确生效所选默认模型与推理强度，重启 ChatGPT 前自动核对配置完整性。' || '' }}
+            ${{ github.ref_name == 'v4.0.56' && '本版整合上游 CC Switch 4.0.52（包含官方多账号独立卡片、会话大纲章节视图、代理与额度统计修复等），并修复 IX 直连模型目录问题：完整保留 Terra / Sol / Astra 全部 9 个模型，支持在 ChatGPT 内自由切换，同时准确生效所选默认模型与推理强度，重启 ChatGPT 前自动核对配置完整性。' || '' }}
 
             ## 下载地址
 
