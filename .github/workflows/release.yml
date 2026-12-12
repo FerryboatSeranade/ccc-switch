@@ -582,7 +582,10 @@ jobs:
 
           # 绿色版（portable）：仅可执行文件打 zip（不参与 Updater）
           $exeCandidates = if ($isArm64) {
-            @('src-tauri/target/aarch64-pc-windows-msvc/release/ccc-switch.exe')
+            @(
+              'src-tauri/target/aarch64-pc-windows-msvc/release/ccc-switch.exe',
+              'src-tauri/target/aarch64-pc-windows-msvc/release/cc-switch.exe'
+            )
           } else {
             @(
               'src-tauri/target/release/ccc-switch.exe',
@@ -723,7 +726,7 @@ jobs:
 
             Claude Code / Codex / Gemini CLI 供应商切换工具
 
-            ${{ github.ref_name == 'v4.0.53' && '本版整合上游 CC Switch 4.0.52（包含官方多账号独立卡片、会话大纲章节视图、代理与额度统计修复等），并修复 IX 直连模型目录问题：完整保留 Terra / Sol / Astra 全部 9 个模型，支持在 ChatGPT 内自由切换，同时准确生效所选默认模型与推理强度，重启 ChatGPT 前自动核对配置完整性。' || '' }}
+            ${{ github.ref_name == 'v4.0.54' && '本版整合上游 CC Switch 4.0.52（包含官方多账号独立卡片、会话大纲章节视图、代理与额度统计修复等），并修复 IX 直连模型目录问题：完整保留 Terra / Sol / Astra 全部 9 个模型，支持在 ChatGPT 内自由切换，同时准确生效所选默认模型与推理强度，重启 ChatGPT 前自动核对配置完整性。' || '' }}
 
             ## 下载地址
 
