@@ -682,7 +682,12 @@ pub(super) fn verify_ix_restart(settings: &Value) -> Result<(), AppError> {
         || first["default_reasoning_level"] != effort
         || !levels.iter().any(|level| level["effort"] == effort)
         || saved.iter().any(|id| !models.iter().any(|row| row["slug"] == *id))
-        || levels.len() < 2
+        || models.iter().any(|row| {
+            let levels = row["supported_reasoning_levels"].as_array();
+            crate::codex_config::IX_EFFORTS.iter().any(|effort| {
+                !levels.is_some_and(|levels| levels.iter().any(|level| level["effort"] == *effort))
+            })
+        })
     {
         return Err(mismatch());
     }

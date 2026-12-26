@@ -2682,7 +2682,7 @@ fn codex_auto_virtual_spec() -> CodexCatalogModelSpec {
     }
 }
 
-const IX_EFFORTS: [&str; 4] = ["low", "medium", "high", "xhigh"];
+pub(crate) const IX_EFFORTS: [&str; 4] = ["low", "medium", "high", "xhigh"];
 
 fn ix_model_family(id: &str) -> bool {
     id.split(['-', '/', ':', '_', '.']).any(|part| {
@@ -2770,10 +2770,11 @@ fn codex_model_catalog_from_settings(
     if let Some(entries) = catalog.get_mut("models").and_then(Value::as_array_mut) {
         apply_codex_per_model_tiers(entries, &specs, profile);
         if ix {
-            // Merge after vendor expansion so selecting a model never strips
-            // extra supported levels. New models may only have a generic template.
+            // Discovery can include newer models absent from the bundled catalog.
+            // Every IX model needs selectable efforts, including those picked in
+            // ChatGPT after launch. Preserve any additional vendor-declared levels.
             let selected = ix_selected_model(settings);
-            if let Some(row) = entries.iter_mut().find(|row| row["slug"] == selected) {
+            for row in entries.iter_mut() {
                 let mut levels = row["supported_reasoning_levels"]
                     .as_array_mut()
                     .map(std::mem::take)
@@ -2786,8 +2787,16 @@ fn codex_model_catalog_from_settings(
                         }));
                     }
                 }
+                levels.sort_by_key(|level| {
+                    CODEX_REASONING_LEVEL_DESCRIPTIONS
+                        .iter()
+                        .position(|(effort, _)| level["effort"] == *effort)
+                        .unwrap_or(usize::MAX)
+                });
                 row["supported_reasoning_levels"] = Value::Array(levels);
-                row["default_reasoning_level"] = json!(ix_effort(settings));
+                if row["slug"] == selected {
+                    row["default_reasoning_level"] = json!(ix_effort(settings));
+                }
             }
         }
     }

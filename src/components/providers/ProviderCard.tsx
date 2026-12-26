@@ -723,10 +723,12 @@ export function ProviderCard({
                 ) : null
               ) : hasMultiplePlans ? (
                 <span className="text-caption text-fg-2">
-                  {t("usage.multiplePlans", {
-                    count: usage?.data?.length || 0,
-                    defaultValue: `${usage?.data?.length || 0} 个套餐`,
-                  })}
+                  {provider.meta?.providerType === "ix_gogoai"
+                    ? "用量概览"
+                    : t("usage.multiplePlans", {
+                        count: usage?.data?.length || 0,
+                        defaultValue: `${usage?.data?.length || 0} 个套餐`,
+                      })}
                 </span>
               ) : (
                 <UsageFooter

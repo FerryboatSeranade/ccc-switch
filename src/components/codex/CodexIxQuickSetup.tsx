@@ -19,7 +19,7 @@ import { parse, stringify } from "smol-toml";
 import { vscodeApi } from "@/lib/api/vscode";
 import ixCodexTemplate from "@/config/ixCodex.toml?raw";
 import { useCallback, useEffect, useState } from "react";
-import { Eye, EyeOff, KeyRound, Loader2, ShieldCheck } from "lucide-react";
+import { Activity, Eye, EyeOff, KeyRound, Loader2, ShieldCheck } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -104,7 +104,7 @@ function saveIxCredentials(credentials: IxSavedCredentials): boolean {
   }
 }
 
-const IX_USAGE_SCRIPT_CODE = `(() => {
+export const IX_USAGE_SCRIPT_CODE = `(() => {
   const timezone = "Asia/Shanghai";
   const pad = function (value) {
     const text = String(value);
@@ -197,15 +197,68 @@ const IX_USAGE_SCRIPT_CODE = `(() => {
         }
         return undefined;
       };
-      const firstRateLimit = function (source) {
+      const collectRateLimits = function (source) {
         const limits = source && (source.rate_limits || source.rateLimits || source.limits);
-        if (!Array.isArray(limits) || limits.length === 0) return {};
-        for (let index = 0; index < limits.length; index += 1) {
-          if (limits[index] && String(limits[index].window || "").toLowerCase() === "7d") {
-            return limits[index];
+        const result = [];
+        if (Array.isArray(limits) && limits.length > 0) {
+          for (let index = 0; index < limits.length; index += 1) {
+            const item = limits[index];
+            if (!item || typeof item !== "object") continue;
+            const limitVal = firstNumber(item, ["limit", "total", "quota", "max", "entitlement"]);
+            if (limitVal === undefined || limitVal <= 0) continue;
+            const usedVal = numberOr(firstNumber(item, ["used", "usage", "current"]), 0);
+            const remainingVal = numberOr(
+              firstNumber(item, ["remaining", "left", "available"]),
+              Math.max(limitVal - usedVal, 0)
+            );
+            const winName = String(item.window || item.window_name || item.name || "7d");
+            const winStart = item.window_start || item.windowStart || null;
+            const winReset =
+              item.reset_at ||
+              item.resets_at ||
+              item.resetAt ||
+              item.next_reset_at ||
+              item.nextResetAt ||
+              resetFromWindowStart(winStart, winName) ||
+              null;
+            result.push({
+              window: winName,
+              limit: limitVal,
+              used: usedVal,
+              remaining: remainingVal,
+              windowStart: winStart,
+              resetsAt: winReset
+            });
+          }
+          return result;
+        }
+        const legacy = findObject(source, ["seven_day", "sevenDay", "weekly", "week", "rate_limit"]);
+        if (legacy) {
+          const limitVal = firstNumber(legacy, ["limit", "total", "quota", "max", "entitlement"]);
+          if (limitVal !== undefined && limitVal > 0) {
+            const usedVal = numberOr(firstNumber(legacy, ["used", "usage", "current"]), 0);
+            const remainingVal = numberOr(
+              firstNumber(legacy, ["remaining", "left", "available"]),
+              Math.max(limitVal - usedVal, 0)
+            );
+            const winName = String(legacy.window || legacy.window_name || legacy.name || "7d");
+            const winStart = legacy.window_start || legacy.windowStart || null;
+            result.push({
+              window: winName,
+              limit: limitVal,
+              used: usedVal,
+              remaining: remainingVal,
+              windowStart: winStart,
+              resetsAt:
+                legacy.reset_at ||
+                legacy.resets_at ||
+                legacy.resetAt ||
+                resetFromWindowStart(winStart, winName) ||
+                null
+            });
           }
         }
-        return limits[0] || {};
+        return result;
       };
       const resetFromWindowStart = function (windowStart, windowName) {
         if (!windowStart) return null;
@@ -224,57 +277,95 @@ const IX_USAGE_SCRIPT_CODE = `(() => {
       const usage = findObject(data, ["usage"]) || data;
       const today = findObject(usage, ["today", "daily", "day", "current_day", "today_usage"]) || data;
       const period = findObject(usage, ["total", "last_30_days", "last30Days", "thirty_days", "month", "period"]) || usage;
-      const quota = findObject(data, ["seven_day", "sevenDay", "weekly", "week", "quota", "rate_limit"]) || firstRateLimit(data);
+      const quotaObj = findObject(data, ["quota"]);
+      const rateLimits = collectRateLimits(data);
+      const primaryRateLimit =
+        rateLimits.find(function (item) {
+          return String(item.window || "").toLowerCase() === "7d";
+        }) ||
+        rateLimits[0] ||
+        null;
       const todayUsed = numberOr(
-        firstNumber(today, ["cost", "actual_cost", "today_usd", "todayUsd", "today_cost", "todayCost", "total_cost", "amount", "usd", "used", "value"]),
+        firstNumber(today, ["actual_cost", "cost", "today_usd", "todayUsd", "today_cost", "todayCost", "total_cost", "amount", "usd", "used", "value"]),
         0
       );
-      const periodUsed = numberOr(
-        firstNumber(period, ["cost", "actual_cost", "last_30_usd", "last30Usd", "last30_cost", "last30Cost", "total_cost", "amount", "usd", "used", "value"]),
+      const allTimeUsed = numberOr(
+        firstNumber(period, ["actual_cost", "cost", "total_cost", "last_30_usd", "last30Usd", "last30_cost", "last30Cost", "amount", "usd", "used", "value"]),
         todayUsed
       );
-      const quotaLimit = numberOr(firstNumber(quota, ["limit", "total", "quota", "max", "entitlement"]), 0);
-      const quotaRemaining = numberOr(firstNumber(quota, ["remaining", "left", "available"]), Math.max(quotaLimit - numberOr(firstNumber(quota, ["used", "usage", "current"]), 0), 0));
-      const quotaUsed = numberOr(firstNumber(quota, ["used", "usage", "current"]), Math.max(quotaLimit - quotaRemaining, 0));
-      const quotaWindow = quota.window || quota.window_name || quota.name || "7d";
-      const quotaUnit = normalizeUsdUnit(quota.unit || quota.currency || data.currency);
-      const totalQuota = firstNumberFrom([data, usage], [
-        "quota",
-        "total_quota",
-        "totalQuota",
-        "quota_total",
-        "quotaTotal",
-        "credit_limit",
-        "creditLimit",
-        "total_credit",
-        "totalCredit"
-      ]);
-      const totalUsed = numberOr(
-        firstNumberFrom([data, usage], [
-          "used_quota",
-          "usedQuota",
-          "quota_used",
-          "quotaUsed",
-          "used_credit",
-          "usedCredit"
-        ]),
-        totalQuota === undefined ? undefined : periodUsed
-      );
-      const totalRemaining = numberOr(
-        firstNumberFrom([data, usage], [
-          "remaining_quota",
-          "remainingQuota",
-          "quota_remaining",
-          "quotaRemaining",
-          "remaining_credit",
-          "remainingCredit",
-          "balance"
-        ]),
-        totalQuota === undefined || totalUsed === undefined
-          ? undefined
-          : Math.max(totalQuota - totalUsed, 0)
-      );
-      const extraQuota = firstNumberFrom([data, usage], [
+      let dailySum = undefined;
+      if (Array.isArray(data.daily_usage) && data.daily_usage.length > 0) {
+        let sum = 0;
+        let hasCost = false;
+        for (let index = 0; index < data.daily_usage.length; index += 1) {
+          const entry = data.daily_usage[index];
+          const val = firstNumber(entry, ["actual_cost", "cost", "total_cost", "usd"]);
+          if (val !== undefined) {
+            sum += val;
+            hasCost = true;
+          }
+        }
+        if (hasCost) dailySum = sum;
+      }
+      const periodUsed = dailySum !== undefined ? dailySum : allTimeUsed;
+      const hasRateLimit = primaryRateLimit !== null;
+      const quotaLimit = primaryRateLimit ? primaryRateLimit.limit : 0;
+      const quotaUsed = primaryRateLimit ? primaryRateLimit.used : 0;
+      const quotaRemaining = primaryRateLimit ? primaryRateLimit.remaining : 0;
+      const quotaWindow = primaryRateLimit ? primaryRateLimit.window : "7d";
+      const quotaUnit = normalizeUsdUnit((quotaObj && quotaObj.unit) || data.unit || data.currency);
+      const rawTotalQuota =
+        firstNumber(quotaObj, ["limit", "total", "quota"]) !== undefined
+          ? firstNumber(quotaObj, ["limit", "total", "quota"])
+          : firstNumberFrom([data, usage], [
+              "total_quota",
+              "totalQuota",
+              "quota_total",
+              "quotaTotal",
+              "credit_limit",
+              "creditLimit",
+              "total_credit",
+              "totalCredit"
+            ]);
+      const totalQuota =
+        rawTotalQuota !== undefined && rawTotalQuota > 0
+          ? rawTotalQuota
+          : undefined;
+      const totalUsed =
+        totalQuota !== undefined
+          ? numberOr(
+              firstNumberFrom([quotaObj, data, usage], [
+                "used",
+                "total_used",
+                "totalUsed",
+                "used_quota",
+                "usedQuota",
+                "quota_used",
+                "quotaUsed",
+                "used_credit",
+                "usedCredit"
+              ]),
+              allTimeUsed
+            )
+          : allTimeUsed;
+      const totalRemaining =
+        totalQuota !== undefined
+          ? numberOr(
+              firstNumberFrom([quotaObj, data, usage], [
+                "remaining",
+                "total_remaining",
+                "totalRemaining",
+                "remaining_quota",
+                "remainingQuota",
+                "quota_remaining",
+                "quotaRemaining",
+                "remaining_credit",
+                "remainingCredit"
+              ]),
+              Math.max(totalQuota - numberOr(totalUsed, 0), 0)
+            )
+          : undefined;
+      const rawExtraQuota = firstNumberFrom([data, usage], [
         "extra_quota",
         "extraQuota",
         "bonus_quota",
@@ -284,47 +375,40 @@ const IX_USAGE_SCRIPT_CODE = `(() => {
         "gift_quota",
         "giftQuota"
       ]);
-      const extraUsed = firstNumberFrom([data, usage], [
-        "extra_used",
-        "extraUsed",
-        "extra_quota_used",
-        "extraQuotaUsed",
-        "bonus_used",
-        "bonusUsed"
-      ]);
-      const extraRemaining = numberOr(
-        firstNumberFrom([data, usage], [
-          "extra_remaining",
-          "extraRemaining",
-          "extra_quota_remaining",
-          "extraQuotaRemaining",
-          "bonus_remaining",
-          "bonusRemaining"
-        ]),
-        extraQuota === undefined || extraUsed === undefined
-          ? undefined
-          : Math.max(extraQuota - extraUsed, 0)
-      );
-      const windowStart = quota.window_start || quota.windowStart || null;
-      const resetsAt =
-        quota.resets_at ||
-        quota.reset_at ||
-        quota.resetAt ||
-        quota.next_reset_at ||
-        quota.nextResetAt ||
-        quota.reset_time ||
-        quota.resetDate ||
-        quota.quota_reset_at ||
-        data.resets_at ||
-        data.reset_at ||
-        data.resetAt ||
-        data.next_reset_at ||
-        data.nextResetAt ||
-        data.reset_time ||
-        data.resetDate ||
-        data.quota_reset_at ||
-        resetFromWindowStart(windowStart, quotaWindow) ||
-        null;
+      const extraQuota =
+        rawExtraQuota !== undefined && rawExtraQuota > 0
+          ? rawExtraQuota
+          : undefined;
+      const extraUsed =
+        extraQuota !== undefined
+          ? numberOr(
+              firstNumberFrom([data, usage], [
+                "extra_quota_used",
+                "extraQuotaUsed",
+                "extra_used",
+                "extraUsed",
+                "bonus_used",
+                "bonusUsed"
+              ]),
+              0
+            )
+          : undefined;
+      const extraRemaining =
+        extraQuota !== undefined
+          ? numberOr(
+              firstNumberFrom([data, usage], [
+                "extra_quota_remaining",
+                "extraQuotaRemaining",
+                "extra_remaining",
+                "extraRemaining",
+                "bonus_remaining",
+                "bonusRemaining"
+              ]),
+              Math.max(extraQuota - numberOr(extraUsed, 0), 0)
+            )
+          : undefined;
+      const windowStart = primaryRateLimit ? primaryRateLimit.windowStart : null;
+      const resetsAt = primaryRateLimit ? primaryRateLimit.resetsAt : null;
       const rawKeyName = firstText(data, ["name", "key_name", "keyName", "api_key_name", "apiKeyName"]);
       const keyName = rawKeyName && rawKeyName.toLowerCase() !== "default" ? rawKeyName : "";
       const rawKeyValue = data.api_key || data.apiKey || data.key || data.sk || "{{apiKey}}";
@@ -335,15 +419,29 @@ const IX_USAGE_SCRIPT_CODE = `(() => {
       const createdAt = data.created_at || data.createdAt || "";
       const updatedAt = data.updated_at || data.updatedAt || "";
       const expiresAt = data.expires_at || data.expiresAt || data.expire_at || "";
+      const rawDaysUntilExpiry = firstNumber(data, ["days_until_expiry", "daysUntilExpiry"]);
+      let daysUntilExpiry =
+        rawDaysUntilExpiry !== undefined && rawDaysUntilExpiry >= 0
+          ? rawDaysUntilExpiry
+          : null;
+      if (daysUntilExpiry === null && expiresAt) {
+        const expMs = new Date(expiresAt).getTime();
+        if (!isNaN(expMs)) {
+          daysUntilExpiry = expMs <= Date.now() ? 0 : Math.floor((expMs - Date.now()) / 86400000);
+        }
+      }
       const status = data.status || (data.active === false || data.is_active === false ? "inactive" : "active");
       const meta = {
         type: "ix_gogoai_usage",
         keyName: keyName,
         maskedKey: maskedKey,
-        group: data.group || data.model_group || "codex",
-        multiplier: data.multiplier || data.rate || "1x",
+        group: firstText(data, ["group", "model_group", "planName"]) || "codex",
+        multiplier: firstText(data, ["multiplier", "rate"]) || "",
         todayUsd: todayUsed,
         last30Usd: periodUsed,
+        allTimeUsd: allTimeUsed,
+        hasRateLimit: hasRateLimit,
+        rateLimits: rateLimits,
         quotaLabel: quotaWindow,
         quotaUsed: quotaUsed,
         quotaLimit: quotaLimit,
@@ -359,7 +457,7 @@ const IX_USAGE_SCRIPT_CODE = `(() => {
         resetsAt: resetsAt,
         expiresAt: expiresAt,
         status: status,
-        daysUntilExpiry: data.days_until_expiry || data.daysUntilExpiry || null,
+        daysUntilExpiry: daysUntilExpiry,
         mode: data.mode || "",
         createdAt: createdAt,
         updatedAt: updatedAt,
@@ -368,46 +466,16 @@ const IX_USAGE_SCRIPT_CODE = `(() => {
         timezone: timezone
       };
 
-      const rows = [
+      return [
         {
           planName: "IX",
-          used: periodUsed,
-          unit: "USD",
-          extra: JSON.stringify(meta)
-        },
-        {
-          planName: "今日",
-          used: todayUsed,
-          unit: "USD"
-        },
-        {
-          planName: "7d",
-          total: quotaLimit,
-          used: quotaUsed,
-          remaining: quotaRemaining,
+          total: totalQuota,
+          used: totalUsed !== undefined ? totalUsed : periodUsed,
+          remaining: totalRemaining,
           unit: quotaUnit,
-          extra: resetsAt || ""
+          extra: JSON.stringify(meta)
         }
       ];
-      if (totalQuota !== undefined || totalUsed !== undefined || totalRemaining !== undefined) {
-        rows.push({
-          planName: "总额度",
-          total: totalQuota,
-          used: totalUsed,
-          remaining: totalRemaining,
-          unit: quotaUnit
-        });
-      }
-      if (extraQuota !== undefined || extraUsed !== undefined || extraRemaining !== undefined) {
-        rows.push({
-          planName: "额外额度",
-          total: extraQuota,
-          used: extraUsed,
-          remaining: extraRemaining,
-          unit: quotaUnit
-        });
-      }
-      return rows;
     }
   };
 })()`;
@@ -1269,12 +1337,55 @@ function IxConnection({
   }, [refresh]);
   const [testing, setTesting] = useState(false);
   const [results, setResults] = useState<
-    Record<string, { label: string; color: string }>
+    Record<string, { label: string; color: string; ms?: number; ok?: boolean }>
   >({});
   const choices = Array.from(
     new Set([IX_CODE_BASE_URL, saved, origin, ...routes]),
   );
-  async function testRoutes() {
+  const probeEndpoint = useCallback(async (url: string, force = false) => {
+    if (!ixOrigin.test(url)) return;
+    if (force) {
+      await queryClient.invalidateQueries({ queryKey: ["ix", "latency", url] });
+    }
+    const [row] = await queryClient
+      .fetchQuery({
+        queryKey: ["ix", "latency", url],
+        staleTime: force ? 0 : 30_000,
+        retry: false,
+        queryFn: () =>
+          vscodeApi.testApiEndpoints([url + "/v1/models"], {
+            timeoutSecs: 4,
+          }),
+      })
+      .catch(() => []);
+    const ms = row?.latency,
+      status = row?.status;
+    const ok =
+      ms != null &&
+      (status === 401 || (status != null && status >= 200 && status < 300));
+    const color = !ok
+      ? "bg-red-500"
+      : (ms ?? Infinity) < 500
+        ? "bg-emerald-500"
+        : "bg-amber-500";
+    const label =
+      ms == null
+        ? row?.error?.includes("超时")
+          ? "超时"
+          : "连接失败"
+        : (ok ? "" : "HTTP " + status + " · ") + ms + " ms";
+    setResults((old) => ({
+      ...old,
+      [url]: { color, label, ms: ms ?? undefined, ok },
+    }));
+  }, []);
+
+  // 挂载或切换当前线路时自动做一次轻量连通性检测（走 30s 缓存），让状态灯即时可读
+  useEffect(() => {
+    void probeEndpoint(origin, false);
+  }, [origin, probeEndpoint]);
+
+  async function testRoutes(force = false) {
     if (testing) return;
     setTesting(true);
 
@@ -1285,48 +1396,32 @@ function IxConnection({
           new Set([IX_CODE_BASE_URL, saved, origin, ...(fresh ?? routes)]),
         )
           .filter((url) => ixOrigin.test(url))
-          .map(async (url) => {
-            const [row] = await queryClient
-              .fetchQuery({
-                queryKey: ["ix", "latency", url],
-                staleTime: 30_000,
-                retry: false,
-                queryFn: () =>
-                  vscodeApi.testApiEndpoints([url + "/v1/models"], {
-                    timeoutSecs: 4,
-                  }),
-              })
-              .catch(() => []);
-            const ms = row?.latency,
-              status = row?.status;
-            const ok =
-              ms != null &&
-              (status === 401 ||
-                (status != null && status >= 200 && status < 300));
-            const color = !ok
-              ? "bg-red-500"
-              : (ms ?? Infinity) < 500
-                ? "bg-emerald-500"
-                : "bg-amber-500";
-            const label =
-              ms == null
-                ? row?.error?.includes("超时")
-                  ? "超时"
-                  : "连接失败"
-                : (ok
-                    ? status === 401
-                      ? "需认证 · "
-                      : ""
-                    : "HTTP " + status + " · ") +
-                  ms +
-                  " ms";
-            setResults((old) => ({ ...old, [url]: { color, label } }));
-          }),
+          .map((url) => probeEndpoint(url, force)),
       );
     } finally {
       setTesting(false);
     }
   }
+
+  const fastestHealthyRoute = (() => {
+    let best: { url: string; ms: number } | null = null;
+    for (const url of choices) {
+      const r = results[url];
+      if (r?.ok && typeof r.ms === "number") {
+        if (!best || r.ms < best.ms) {
+          best = { url, ms: r.ms };
+        }
+      }
+    }
+    return best;
+  })();
+  const currentRouteResult = results[origin];
+  const shouldSuggestFasterRoute =
+    fastestHealthyRoute !== null &&
+    fastestHealthyRoute.url !== origin &&
+    (!currentRouteResult?.ok ||
+      (typeof currentRouteResult.ms === "number" &&
+        currentRouteResult.ms - fastestHealthyRoute.ms >= 300));
   function indicator(url: string) {
     const result = results[url];
     return (
@@ -1402,6 +1497,17 @@ function IxConnection({
     };
   }, [key, origin, saved, provider.id]);
   if (!key) return null;
+  const savedModel = isIxModel(provider.settingsConfig.ixModel)
+    ? provider.settingsConfig.ixModel
+    : isIxModel(provider.settingsConfig.ixDefaultModel)
+      ? provider.settingsConfig.ixDefaultModel
+      : defaultModel;
+  const savedEffort = provider.settingsConfig.ixEffort ?? "low";
+  const isDirty =
+    origin !== saved ||
+    model.trim() !== savedModel ||
+    effort !== savedEffort ||
+    additions.length > 0;
   const base = origin + "/v1";
   async function run(apply: boolean) {
     if (!key || busy) return;
@@ -1532,12 +1638,28 @@ function IxConnection({
       <legend className="sr-only">当前配置 · {provider.name}</legend>
       <div className="flex flex-wrap items-end gap-2">
         <div className="min-w-0 grow basis-60">
-          线路
+          <div className="flex items-center justify-between gap-2">
+            <span>线路</span>
+            <button
+              type="button"
+              disabled={busy || testing}
+              onClick={() => void testRoutes(true)}
+              className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium text-sky-700 transition-colors hover:bg-sky-500/10 disabled:opacity-50 dark:text-sky-300"
+              title="测试全部可选线路的延迟与连通性"
+            >
+              {testing ? (
+                <Loader2 className="size-3 animate-spin" />
+              ) : (
+                <Activity className="size-3" />
+              )}
+              <span>{testing ? "测速中…" : "线路测速"}</span>
+            </button>
+          </div>
           <Select
             disabled={busy}
             value={origin}
             onOpenChange={(open) => {
-              if (open) void testRoutes();
+              if (open) void testRoutes(false);
             }}
             onValueChange={(value) => {
               request.current++;
@@ -1705,11 +1827,62 @@ function IxConnection({
             <option value="xhigh">极高 · xhigh</option>
           </select>
         </label>
-        <Button size="sm" disabled={loading} onClick={() => void run(true)}>
-          应用配置
+        <Button
+          size="sm"
+          variant={isDirty ? "default" : "outline"}
+          className={
+            isDirty
+              ? "relative ring-2 ring-orange-500/40"
+              : "border-orange-500/40 bg-orange-500/12 font-medium text-orange-700 hover:bg-orange-500/20 hover:text-orange-800 dark:border-orange-400/40 dark:bg-orange-500/15 dark:text-orange-300 dark:hover:bg-orange-500/25"
+          }
+          disabled={loading}
+          title={
+            isDirty
+              ? "检测到未应用修改，点击写入配置并提示重启客户端"
+              : "当前配置已应用；点击可重新写入并刷新"
+          }
+          onClick={() => void run(true)}
+        >
+          {busy ? (
+            <>
+              <Loader2 className="mr-1.5 size-3.5 animate-spin" />
+              应用中…
+            </>
+          ) : isDirty ? (
+            <>
+              <span className="mr-1.5 inline-block size-2 rounded-full bg-white animate-pulse" />
+              应用配置
+            </>
+          ) : (
+            "已应用"
+          )}
         </Button>
       </div>
       <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-muted-foreground">
+        {isDirty && (
+          <span
+            role="status"
+            className="font-medium text-orange-700 dark:text-orange-300"
+          >
+            有未应用修改，请点击「应用配置」写入生效
+          </span>
+        )}
+        {shouldSuggestFasterRoute && fastestHealthyRoute && (
+          <button
+            type="button"
+            className="font-medium text-emerald-700 hover:underline dark:text-emerald-400"
+            onClick={() => {
+              request.current++;
+              setLoading(false);
+              toggle(false);
+              setOrigin(fastestHealthyRoute.url);
+              setModels([]);
+            }}
+          >
+            切到更快线路（{fastestHealthyRoute.url.replace(/^https:\/\//, "")} ·{" "}
+            {fastestHealthyRoute.ms} ms）
+          </button>
+        )}
         {additions.length > 0 && (
           <span role="status" className="break-all text-sky-700 dark:text-sky-300">
             {savedIds.length ? "发现新模型" : "可同步模型"} ·{" "}

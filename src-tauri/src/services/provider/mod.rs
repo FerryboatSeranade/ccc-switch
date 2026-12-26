@@ -823,10 +823,32 @@ mod tests {
             let row = &data["models"][0];
             assert_eq!(row["slug"], "gpt-5.6-terra");
             assert_eq!(row["default_reasoning_level"], "medium");
-            let levels = row["supported_reasoning_levels"].as_array().unwrap();
-            for effort in ["low", "medium", "high", "xhigh"] {
-                assert!(levels.iter().any(|entry| entry["effort"] == effort));
+            // Unselected models must remain adjustable after picking them in ChatGPT.
+            for model in data["models"].as_array().unwrap() {
+                let levels = model["supported_reasoning_levels"].as_array().unwrap();
+                for effort in ["low", "medium", "high", "xhigh"] {
+                    assert!(
+                        levels.iter().any(|entry| entry["effort"] == effort),
+                        "{} is missing {effort}",
+                        model["slug"]
+                    );
+                }
+                let selectable: Vec<_> = levels
+                    .iter()
+                    .filter_map(|level| level["effort"].as_str())
+                    .filter(|effort| crate::codex_config::IX_EFFORTS.contains(effort))
+                    .collect();
+                assert_eq!(selectable, crate::codex_config::IX_EFFORTS);
             }
+
+            // A complete model list with generic single-effort metadata also fails.
+            let mut incomplete = data.clone();
+            incomplete["models"][2]["supported_reasoning_levels"] = json!([
+                {"effort":"none","description":"Disable Thinking"},
+                {"effort":"high","description":"Enabled Thinking"}
+            ]);
+            write_json_file(&catalog, &incomplete).unwrap();
+            assert!(codex_direct::verify_ix_restart(&provider.settings_config).is_err());
 
             // A previous single-model projection must not pass the restart check.
             write_json_file(&catalog, &json!({"models": [row]})).unwrap();
