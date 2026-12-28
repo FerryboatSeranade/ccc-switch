@@ -1,11 +1,11 @@
-# Codex Switch ユーザーマニュアル
+# CC Switch ユーザーマニュアル
 
-> Claude Code / Claude Desktop / Codex / Gemini CLI / Grok Build / OpenCode / OpenClaw / Hermes / Pi / MiniMax Code オールインワンアシスタント
+> Claude Code / Claude Desktop / Codex / Gemini CLI / Grok Build / OpenCode / OpenClaw / Hermes Agent / Pi / MiniMax Code / Kimi Code / DeepSeek Harness / Antigravity / Oh My Pi / GitHub Copilot CLI / WorkBuddy / CodeBuddy CLI / ZCode / Qoder CLI / Step Code オールインワンアシスタント
 
 ## 目次構成
 
 ```
-📚 Codex Switch ユーザーマニュアル
+📚 CC Switch ユーザーマニュアル
 │
 ├── 1. はじめに
 │   ├── 1.1 ソフトウェア紹介
@@ -27,7 +27,8 @@
 │   ├── 3.2 Prompts プロンプト管理
 │   ├── 3.3 Skills スキル管理
 │   ├── 3.4 セッションマネージャー
-│   └── 3.5 ワークスペースとメモリー
+│   ├── 3.5 ワークスペースとメモリー
+│   └── 3.6 プラグイン管理
 │
 ├── 4. ローカルルーティングと高可用性
 │   ├── 4.1 ローカルルーティングサービス
@@ -76,6 +77,7 @@
 | [3.3-skills.md](./3-extensions/3.3-skills.md) | スキルの発見、インストール・アンインストール、リポジトリ管理 |
 | [3.4-sessions.md](./3-extensions/3.4-sessions.md) | セッションマネージャー：閲覧、検索、再開、削除 |
 | [3.5-workspace.md](./3-extensions/3.5-workspace.md) | ワークスペースファイルとデイリーメモリー（OpenClaw） |
+| [3.6-plugins.md](./3-extensions/3.6-plugins.md) | プラグインのインストール、有効化、更新・アンインストール、マーケットプレイス |
 
 ### 4. ローカルルーティングと高可用性
 
@@ -92,7 +94,7 @@
 
 | ファイル | 内容 |
 |------|------|
-| [5.1-config-files.md](./5-faq/5.1-config-files.md) | Codex Switch のストレージ、CLI 設定ファイル形式 |
+| [5.1-config-files.md](./5-faq/5.1-config-files.md) | CC Switch のストレージ、CLI 設定ファイル形式 |
 | [5.2-questions.md](./5-faq/5.2-questions.md) | よくある質問と回答 |
 | [5.3-deeplink.md](./5-faq/5.3-deeplink.md) | ディープリンクプロトコル、生成と使用方法 |
 | [5.4-env-conflict.md](./5-faq/5.4-env-conflict.md) | 環境変数の競合検出と対処 |
@@ -108,15 +110,15 @@
 
 ## バージョン情報
 
-- ドキュメントバージョン：v4.0.4
-- 最終更新：2026-10-07
-- Codex Switch v4.0.4+ 対応
+- ドキュメントバージョン：v4.0.63
+- 最終更新：2026-12-26
+- CC Switch v4.0.63+ 対応
 
 ### 最近の主な変更（v4.0）
 
 - **インターフェースの刷新**：上部のナビゲーションが左サイドバーになり、使用量、アカウント、MCP、Skills、プロンプト、セッション、アプリがそれぞれ独立したページになりました。設定は一般、アプリ設定、ローカルルーティング、ネットワーク、データ、情報の 6 グループに分かれています — 詳細は [1.3 インターフェース概要](./1-getting-started/1.3-interface.md)、[1.5 個人設定](./1-getting-started/1.5-settings.md)
 - **直接接続 / ルーティング / 集約の 3 つの接続モード**：各アプリページの上部で選び、直接接続へは 1 ステップで戻せます — 詳細は [2.2 プロバイダーの切り替え](./2-providers/2.2-switch.md)
-- **集約モードを追加**：Claude Code と Codex で、1 つのセッションの中で複数のプロバイダーのモデルを使い分けられます — 詳細は [4.6 集約モード](./4-proxy/4.6-aggregation.md)
+- **集約モードを追加**：Claude Code、Claude Desktop、Codex、Antigravity で、1 つのセッションの中で複数のプロバイダーのモデルを使い分けられます — 詳細は [4.6 集約モード](./4-proxy/4.6-aggregation.md)
 - **切り替えはキーとなるフィールドだけを変更**：アドレス、キー、モデルなど以外の設定はそのまま残り、共通設定スニペットは使われなくなりました — 詳細は [2.3 プロバイダーの編集](./2-providers/2.3-edit.md)
 - **アカウント**：ChatGPT、GitHub Copilot、xAI などのログインをサイドバーの「アカウント」でまとめて管理します — 詳細は [1.5 個人設定](./1-getting-started/1.5-settings.md)
 - **「アプリ」ページ**：各 CLI ツールのインストールとアップグレード、サイドバーに表示するアプリの選択ができます — 詳細は [1.2 インストールガイド](./1-getting-started/1.2-installation.md)
@@ -126,5 +128,5 @@
 
 Issue や PR でドキュメントの改善にご協力ください：
 
-- GitHub Issues
-- GitHub Repository
+- [GitHub Issues](https://github.com/farion1231/cc-switch/issues)
+- [GitHub Repository](https://github.com/farion1231/cc-switch)

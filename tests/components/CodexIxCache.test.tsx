@@ -75,7 +75,7 @@ it.each([true, false])(
       target: { value: "medium" },
     });
     expect(screen.queryByLabelText("仅向 Codex 提供所选模型和强度")).toBeNull();
-    vi.mocked(providersApi.update).mockResolvedValueOnce(true);
+    vi.mocked(providersApi.update).mockResolvedValueOnce({ clientConfigChanged: true });
     fireEvent.click(screen.getByText("应用配置"));
     await waitFor(() =>
       expect(onApplied).toHaveBeenCalledWith({
@@ -145,8 +145,8 @@ it("waits for the initial IX model list when applying before discovery finishes"
     />,
   );
   await waitFor(() => expect(fetchModelsForConfig).toHaveBeenCalledOnce());
-  vi.mocked(providersApi.update).mockResolvedValueOnce(true);
-  fireEvent.click(screen.getByText("应用配置"));
+  vi.mocked(providersApi.update).mockResolvedValueOnce({ clientConfigChanged: true });
+  fireEvent.click(screen.getByText("已应用"));
   expect(onApplied).not.toHaveBeenCalled();
   finish();
   await waitFor(() => expect(onApplied).toHaveBeenCalledOnce());

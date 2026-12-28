@@ -87,6 +87,7 @@ const createDefaultProviders = (): ProvidersByApp => ({
   codebuddy: {},
   zcode: {},
   qoder: {},
+  stepcode: {},
 });
 
 const createDefaultCurrent = (): CurrentProviderState => ({
@@ -109,6 +110,7 @@ const createDefaultCurrent = (): CurrentProviderState => ({
   codebuddy: "",
   zcode: "",
   qoder: "",
+  stepcode: "",
 });
 
 let providers = createDefaultProviders();
@@ -141,7 +143,7 @@ let settingsState: Settings = {
     agy: false,
     omp: false,
     copilot: false,
-    workbuddy: false, codebuddy: false, zcode: false, qoder: false,
+    workbuddy: false, codebuddy: false, zcode: false, qoder: false, stepcode: false,
   },
   claudeConfigDir: "/default/claude",
   codexConfigDir: "/default/codex",
@@ -307,7 +309,7 @@ export const resetProviderState = () => {
       agy: false,
       omp: false,
       copilot: false,
-      workbuddy: false, codebuddy: false, zcode: false, qoder: false,
+      workbuddy: false, codebuddy: false, zcode: false, qoder: false, stepcode: false,
     },
     claudeConfigDir: "/default/claude",
     codexConfigDir: "/default/codex",

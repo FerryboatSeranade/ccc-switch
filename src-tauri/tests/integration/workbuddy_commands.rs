@@ -1,5 +1,6 @@
 use ccc_switch_lib::{
-    AppType, McpServer, McpService, Prompt, PromptService, Provider, ProviderService,
+    update_settings, AppSettings, AppType, McpServer, McpService, Prompt, PromptService, Provider,
+    ProviderService, WorkBuddyEdition,
 };
 use serde_json::{json, Value};
 use std::fs;
