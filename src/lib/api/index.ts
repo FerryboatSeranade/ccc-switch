@@ -1,5 +1,15 @@
 export { codexGogoaisApi } from "./codexGogoais";
 export type { CodexGogoaisLoginInput, CodexGogoaisLoginResult } from "./codexGogoais";
+export { ccSwitchInteropApi } from "./ccSwitchInterop";
+export type {
+  CcSwitchConflictMode,
+  CcSwitchInteropStatus,
+  CcSwitchImportOptions,
+  CcSwitchSyncOptions,
+  CcSwitchTransferResult,
+  InteropContentSummary,
+  LegacyCcSwitchMigrationNotice,
+} from "./ccSwitchInterop";
 export type { AppId } from "./types";
 export { piApi } from "./pi";
 export { providersApi, universalProvidersApi } from "./providers";

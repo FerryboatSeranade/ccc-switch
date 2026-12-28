@@ -3207,7 +3207,7 @@ command = "own"
         };
         // 只启用 Claude 时装了 foo、bar。Codex 里有用户自己的 foo；bar 是以前同步过去的副本
         for name in ["foo", "bar"] {
-            write(&format!(".cc-switch/skills/{name}/SKILL.md"), "managed");
+            write(&format!(".codex-switch/skills/{name}/SKILL.md"), "managed");
             state
                 .db
                 .save_skill(&claude_only_skill(&format!("local:{name}"), name))
@@ -3230,7 +3230,7 @@ command = "own"
         // 没给 Codex 勾选，卸载也不该带走它自己的
         SkillService::uninstall(&state.db, "local:foo").unwrap();
         assert!(notes.exists(), "卸载后");
-        assert!(!home.path().join(".cc-switch/skills/foo").exists());
+        assert!(!home.path().join(".codex-switch/skills/foo").exists());
     }
 
     #[test]

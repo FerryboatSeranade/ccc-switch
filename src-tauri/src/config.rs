@@ -323,27 +323,46 @@ pub fn get_claude_settings_path() -> PathBuf {
     settings
 }
 
+pub(crate) const APP_CONFIG_DIR_NAME: &str = ".codex-switch";
+pub(crate) const LEGACY_CC_SWITCH_DIR_NAME: &str = ".cc-switch";
+
+/// 获取 CodexSwitch 默认应用配置目录路径 (~/.codex-switch)
 pub(crate) fn get_default_app_config_dir() -> PathBuf {
-    get_home_dir().join(".cc-switch")
+    get_home_dir().join(APP_CONFIG_DIR_NAME)
 }
 
-/// 获取应用配置目录路径 (~/.cc-switch)
+/// 获取原版 CC Switch 的默认数据目录路径 (~/.cc-switch)
+pub fn get_legacy_cc_switch_dir() -> PathBuf {
+    get_home_dir().join(LEGACY_CC_SWITCH_DIR_NAME)
+}
+
+fn expand_tilde_path(raw: &str) -> PathBuf {
+    if raw == "~" {
+        return get_home_dir();
+    }
+    if let Some(stripped) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
+        return get_home_dir().join(stripped);
+    }
+    PathBuf::from(raw)
+}
+
+/// 获取应用配置目录路径 (默认 ~/.codex-switch；支持 Store 覆盖及 CODEX_SWITCH_CONFIG_DIR 环境变量)
 pub fn get_app_config_dir() -> PathBuf {
     if let Some(custom) = crate::app_store::get_app_config_dir_override() {
         return custom;
     }
 
+    if let Ok(env_dir) = std::env::var("CODEX_SWITCH_CONFIG_DIR") {
+        let trimmed = env_dir.trim();
+        if !trimmed.is_empty() {
+            return expand_tilde_path(trimmed);
+        }
+    }
+
     let default_dir = get_default_app_config_dir();
 
-    // 兼容 v3.10.3：当用户环境存在 `HOME` 且与真实用户目录不同，
-    // v3.10.3 可能在 `HOME/.cc-switch/` 下创建/使用了数据库。
-    // 这里仅在“默认位置没有数据库”时回退到旧位置，避免再次出现“供应商消失”问题，
-    // 同时也避免新安装因为 `HOME` 被设置而写入非预期路径。
-    //
-    // `CC_SWITCH_TEST_HOME` 是测试用的显式 home 覆盖，必须在这里短路：测试的临时
-    // 目录本来就不带 cc-switch.db，若不先返回，下面的 HOME 回退会把测试指向真实
-    // 用户库（Windows 上 runner 的 HOME 下常常确实有该 db），既污染用户数据，又让
-    // 隔离测试读到别人写的状态而失败。
+    // 兼容 Windows 上 HOME 与 USERPROFILE 不一致时的旧位置回退（仅限 .codex-switch 自身目录，
+    // 绝不回退到原版 ~/.cc-switch，避免数据库 Schema 版本互锁）。
     #[cfg(windows)]
     if test_home_override().is_some() {
         return default_dir;
@@ -356,10 +375,10 @@ pub fn get_app_config_dir() -> PathBuf {
             if let Ok(home_env) = std::env::var("HOME") {
                 let trimmed = home_env.trim();
                 if !trimmed.is_empty() {
-                    let legacy_dir = PathBuf::from(trimmed).join(".cc-switch");
+                    let legacy_dir = PathBuf::from(trimmed).join(APP_CONFIG_DIR_NAME);
                     if legacy_dir.join("cc-switch.db").exists() {
                         log::info!(
-                            "Detected v3.10.3 legacy database at {}, using it instead of {}",
+                            "Detected legacy CodexSwitch database at {}, using it instead of {}",
                             legacy_dir.display(),
                             default_dir.display()
                         );
@@ -928,7 +947,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let home = tempfile::tempdir().unwrap();
-        let dir = home.path().join(".cc-switch");
+        let dir = home.path().join(".codex-switch");
         ensure_private_default_app_config_dir(&dir).unwrap();
         assert_eq!(
             fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
@@ -965,7 +984,7 @@ mod tests {
         let target = home.path().join("shared-config");
         fs::create_dir(&target).unwrap();
         fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
-        let dir = home.path().join(".cc-switch");
+        let dir = home.path().join(".codex-switch");
         symlink(&target, &dir).unwrap();
 
         ensure_private_default_app_config_dir(&dir).unwrap();
@@ -1372,7 +1391,7 @@ mod tests {
 
         // 假装 HOME 指向另一处，并且那里有一份 db——正是会触发回退的形状
         let legacy_home = tempfile::tempdir().expect("tempdir");
-        let legacy_dir = legacy_home.path().join(".cc-switch");
+        let legacy_dir = legacy_home.path().join(".codex-switch");
         std::fs::create_dir_all(&legacy_dir).expect("create legacy dir");
         std::fs::write(legacy_dir.join("cc-switch.db"), b"legacy").expect("seed legacy db");
 
@@ -1385,7 +1404,7 @@ mod tests {
 
         drop(env);
 
-        let expected = test_home.path().join(".cc-switch");
+        let expected = test_home.path().join(".codex-switch");
         assert_eq!(
             dir, expected,
             "测试 home 优先：不得回退到 HOME 下的旧库目录"

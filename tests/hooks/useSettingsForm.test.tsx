@@ -87,7 +87,7 @@ describe("useSettingsForm Hook", () => {
       hermes: false,
       pi: false,
       grokbuild: false,
-      workbuddy: false, codebuddy: false, zcode: false, qoder: false, copilot: false, omp: false, agy: false, dsh: false, mcode: false, kimi: false,
+      workbuddy: false, codebuddy: false, zcode: false, qoder: false, stepcode: false, copilot: false, omp: false, agy: false, dsh: false, mcode: false, kimi: false,
     });
     expect(settings.claudeConfigDir).toBe("/Users/demo");
     expect(settings.codexConfigDir).toBeUndefined();

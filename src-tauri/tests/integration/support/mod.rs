@@ -72,6 +72,7 @@ pub fn reset_test_fs() {
         ".claude",
         ".codex",
         ".cc-switch",
+        ".codex-switch",
         ".gemini",
         ".grok",
         ".hermes",

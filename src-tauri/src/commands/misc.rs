@@ -156,6 +156,13 @@ pub async fn get_skills_migration_result() -> Result<Option<SkillsMigrationPaylo
     Ok(crate::init_status::take_skills_migration_result())
 }
 
+/// 获取首次从原版 `~/.cc-switch` 迁移至独立 `~/.codex-switch` 的结果（只返回一次）。
+#[tauri::command]
+pub async fn get_legacy_cc_switch_migration_notice(
+) -> Result<Option<crate::init_status::LegacyCcSwitchMigrationNotice>, String> {
+    Ok(crate::init_status::take_legacy_cc_switch_migration_notice())
+}
+
 #[derive(serde::Serialize)]
 pub struct ToolVersion {
     name: String,

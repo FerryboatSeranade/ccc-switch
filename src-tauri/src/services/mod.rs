@@ -2,6 +2,7 @@ pub mod agy_account;
 pub mod auto_sync;
 pub mod backup_storage;
 pub mod balance;
+pub mod cc_switch_interop;
 pub mod claude_account;
 pub(crate) mod code_assist_plan;
 pub mod codebuddy_account;

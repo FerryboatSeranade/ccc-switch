@@ -102,6 +102,47 @@ pub fn take_skills_migration_result() -> Option<SkillsMigrationPayload> {
     }
 }
 
+// ============================================================
+// 从原版 ~/.cc-switch 迁移到独立 ~/.codex-switch 的一次性提示
+// ============================================================
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LegacyCcSwitchMigrationNotice {
+    /// "full_copy" | "compat_extract" | "degraded_fresh"
+    pub mode: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_version: Option<i32>,
+    pub supported_version: i32,
+    pub providers_imported: usize,
+    pub mcp_imported: usize,
+    pub prompts_imported: usize,
+    pub skills_imported: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+}
+
+static LEGACY_CC_SWITCH_MIGRATION: OnceLock<RwLock<Option<LegacyCcSwitchMigrationNotice>>> =
+    OnceLock::new();
+
+fn legacy_cc_switch_migration_cell() -> &'static RwLock<Option<LegacyCcSwitchMigrationNotice>> {
+    LEGACY_CC_SWITCH_MIGRATION.get_or_init(|| RwLock::new(None))
+}
+
+pub fn set_legacy_cc_switch_migration_notice(notice: LegacyCcSwitchMigrationNotice) {
+    if let Ok(mut guard) = legacy_cc_switch_migration_cell().write() {
+        *guard = Some(notice);
+    }
+}
+
+pub fn take_legacy_cc_switch_migration_notice() -> Option<LegacyCcSwitchMigrationNotice> {
+    if let Ok(mut guard) = legacy_cc_switch_migration_cell().write() {
+        guard.take()
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

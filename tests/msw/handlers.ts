@@ -83,6 +83,30 @@ export const handlers = [
   http.post(`${TAURI_ENDPOINT}/get_skills_migration_result`, () =>
     success(null),
   ),
+  http.post(`${TAURI_ENDPOINT}/get_legacy_cc_switch_migration_notice`, () =>
+    success(null),
+  ),
+  http.post(`${TAURI_ENDPOINT}/inspect_cc_switch_interop`, () =>
+    success({
+      currentDataDir: "/mock/.codex-switch",
+      legacyDir: "/mock/.cc-switch",
+      legacyDbPath: "/mock/.cc-switch/cc-switch.db",
+      isSameDir: false,
+      legacyDbExists: false,
+      legacySchemaVersion: null,
+      supportedSchemaVersion: 32,
+      legacyIsNewer: false,
+      canImport: false,
+      canSyncBack: true,
+      localSummary: {
+        totalProviders: 0,
+        providersByApp: {},
+        mcpServers: 0,
+        prompts: 0,
+        skills: 0,
+      },
+    }),
+  ),
   http.post(`${TAURI_ENDPOINT}/list_profiles`, () => success([])),
   http.post(`${TAURI_ENDPOINT}/get_providers`, async ({ request }) => {
     const { app } = await withJson<{ app: AppId }>(request);

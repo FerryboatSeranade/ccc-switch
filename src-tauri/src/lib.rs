@@ -695,6 +695,16 @@ pub fn run() {
             // 放在日志系统初始化之后，确保 init 的日志能正常输出。
             usage_events::init(app.handle().clone());
 
+            // 首次从原版 ~/.cc-switch 一次性只读迁移至独立目录 ~/.codex-switch
+            // 必须在 Database::init() 与 preflight 检查之前运行：
+            // - 兼容版本（<= SCHEMA_VERSION）：只读在线备份拷贝，绝不修改原版库；
+            // - 未来更高版本（> SCHEMA_VERSION）：新建独立库并动态列探测安全提取，绝不锁死启动。
+            if let Some(notice) =
+                crate::services::cc_switch_interop::maybe_migrate_from_cc_switch_on_startup()
+            {
+                crate::init_status::set_legacy_cc_switch_migration_notice(notice);
+            }
+
             // 初始化数据库
             let app_config_dir = crate::config::get_app_config_dir();
             let db_path = app_config_dir.join("cc-switch.db");
@@ -1531,6 +1541,10 @@ pub fn run() {
             commands::get_init_error,
             commands::get_migration_result,
             commands::get_skills_migration_result,
+            commands::get_legacy_cc_switch_migration_notice,
+            commands::inspect_cc_switch_interop,
+            commands::import_from_cc_switch,
+            commands::sync_to_cc_switch,
             commands::open_app_config_folder,
             commands::reveal_app_log_file,
             commands::read_live_provider_settings,

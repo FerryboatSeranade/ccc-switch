@@ -987,6 +987,47 @@ function App() {
     checkSkillsMigration();
   }, [t, queryClient]);
 
+  useEffect(() => {
+    const checkLegacyCcSwitchMigration = async () => {
+      try {
+        const notice = await invoke<{
+          mode: string;
+          sourceVersion?: number;
+          supportedVersion: number;
+          providersImported: number;
+          mcpImported: number;
+          promptsImported: number;
+          skillsImported: number;
+          warning?: string;
+        } | null>("get_legacy_cc_switch_migration_notice");
+        if (!notice) return;
+        if (notice.mode === "full_copy") {
+          toast.success("已切换至独立数据目录（~/.codex-switch）", {
+            description: `已只读迁移原版 CC Switch 配置（${notice.providersImported} 个供应商、${notice.mcpImported} 个 MCP、${notice.promptsImported} 个提示词、${notice.skillsImported} 个 Skills），原版数据未受改动。`,
+            closeButton: true,
+          });
+        } else if (notice.mode === "compat_extract") {
+          toast.info("已切换至独立数据目录并兼容导入原版配置", {
+            description: `检测到原版 CC Switch 数据库为较新版本（v${notice.sourceVersion ?? "?"} > v${notice.supportedVersion}），已通过只读兼容模式提取 ${notice.providersImported} 个供应商、${notice.mcpImported} 个 MCP、${notice.promptsImported} 个提示词、${notice.skillsImported} 个 Skills。`,
+            closeButton: true,
+          });
+        } else if (notice.warning) {
+          toast.warning("已切换至独立数据目录（~/.codex-switch）", {
+            description: notice.warning,
+            closeButton: true,
+          });
+        }
+      } catch (error) {
+        console.error(
+          "[App] Failed to check legacy CC Switch migration notice:",
+          error,
+        );
+      }
+    };
+
+    checkLegacyCcSwitchMigration();
+  }, []);
+
   const prevActiveAppRef = useRef<AppId>(activeApp);
   useEffect(() => {
     if (prevActiveAppRef.current === activeApp) return;

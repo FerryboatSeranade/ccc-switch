@@ -32,6 +32,7 @@ import { useSettingsQuery } from "@/lib/query";
 import type { SettingsSection } from "@/lib/navigation";
 import { AppPageHeader } from "@/components/shell/AppPageHeader";
 import { DirectoryInput } from "@/components/settings/DirectorySettings";
+import { CcSwitchInteropSection } from "@/components/settings/CcSwitchInteropSection";
 import { ImportExportSection } from "@/components/settings/ImportExportSection";
 import { BackupListSection } from "@/components/settings/BackupListSection";
 import { WebdavSyncSection } from "@/components/settings/WebdavSyncSection";
@@ -601,6 +602,17 @@ export function SettingsPage({
                   />
                 </SettingsRow>
               </SettingsCard>
+            </SettingsBlock>
+            <SettingsBlock
+              title={t("settings.ccSwitchInterop.blockTitle")}
+              help={{
+                title: t("settings.ccSwitchInterop.blockTitle"),
+                body: t("settings.ccSwitchInterop.blockHelp"),
+              }}
+            >
+              <div className="rounded-panel border border-border bg-surface p-5">
+                <CcSwitchInteropSection onImportSuccess={onImportSuccess} />
+              </div>
             </SettingsBlock>
             <SettingsBlock
               title={t("settings.advanced.data.title")}
