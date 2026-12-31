@@ -14,6 +14,7 @@ import {
   Loader2,
   RefreshCw,
   RotateCcw,
+  ShieldAlert,
   Shuffle,
   Stethoscope,
   XCircle,
@@ -50,7 +51,7 @@ type DiagnosticItem = {
   label: string;
   status: DiagnosticStatus;
   detail: string;
-  action?: "reapply" | "syncHistory" | "restartApp";
+  action?: "reapply" | "syncHistory" | "restartApp" | "purify";
 };
 
 function resolveProviderKey(provider?: Provider): string {
@@ -74,10 +75,12 @@ export function CodexIxControls({
   slot,
   currentId,
   providers,
+  isProxyMode = false,
 }: {
   slot?: HTMLDivElement | null;
   currentId: string;
   providers: Record<string, Provider>;
+  isProxyMode?: boolean;
 }) {
   const [guide, setGuide] = useState(false);
   const [appliedSelection, setAppliedSelection] = useState<{
@@ -101,6 +104,8 @@ export function CodexIxControls({
   const [diagOpen, setDiagOpen] = useState(false);
   const [diagRunning, setDiagRunning] = useState(false);
   const [diagReapplying, setDiagReapplying] = useState(false);
+  const [diagPurifying, setDiagPurifying] = useState(false);
+  const [hasOfficialResidual, setHasOfficialResidual] = useState(false);
   const [diagItems, setDiagItems] = useState<DiagnosticItem[]>([]);
   const handleCodexQuickConfigured = useCallback(async () => {
     await Promise.all([
@@ -402,14 +407,139 @@ export function CodexIxControls({
         });
       }
 
-      // 2-4 并行执行：本地实盘配置、系统环境变量冲突、线路连通性
-      const [liveResult, envResult, endpointResult] = await Promise.allSettled([
-        vscodeApi.getLiveProviderSettings("codex"),
-        checkEnvConflicts("codex"),
-        vscodeApi.testApiEndpoints([`${expectedBaseUrl}/models`], {
-          timeoutSecs: 5,
-        }),
-      ]);
+      // 2-5 并行执行：本地实盘配置、系统环境变量冲突、线路连通性、官方账号残留深度体检
+      const [liveResult, envResult, endpointResult, residualResult] =
+        await Promise.allSettled([
+          vscodeApi.getLiveProviderSettings("codex"),
+          checkEnvConflicts("codex"),
+          vscodeApi.testApiEndpoints([`${expectedBaseUrl}/models`], {
+            timeoutSecs: 5,
+          }),
+          settingsApi.getCodexResidualDiagnostics(),
+        ]);
+
+      let detectedOfficialResidual = false;
+
+      // 2. 官方账号登录残留（auth.json / 系统钥匙串 / config.toml / 后台守护进程）
+      if (residualResult.status === "fulfilled" && residualResult.value) {
+        const res = residualResult.value;
+        const onThirdParty = !res.currentProviderIsOfficial && !res.isProxyMode;
+
+        // 2a. auth.json & 系统钥匙串官方 OAuth 残留
+        if (onThirdParty) {
+          const authIssues: string[] = [];
+          if (res.authJsonMixedWithApiKey) {
+            authIssues.push(
+              "auth.json 混存了官方 ChatGPT OAuth tokens 与中转 API Key（auth_mode=chatgpt）",
+            );
+          } else if (res.authJsonHasOfficialOauth) {
+            authIssues.push(
+              `auth.json 仍残留官方 ChatGPT 登录态（auth_mode=${res.authMode ?? "chatgpt"}）`,
+            );
+          }
+          if (res.keyringStatus === "found") {
+            authIssues.push(
+              "系统钥匙串 / Windows 凭据管理器中仍存在官方 Codex Auth 凭据",
+            );
+          } else if (res.keyringStatus === "unavailable") {
+            authIssues.push(
+              "未能读取系统钥匙串（若仍显示官方账号请在终端执行 codex logout）",
+            );
+          }
+          if (res.preserveOfficialAuthEnabled) {
+            authIssues.push("「非接管切换时保留官方登录」开关当前为开启状态");
+          }
+
+          if (authIssues.length > 0) {
+            detectedOfficialResidual = true;
+            items.push({
+              id: "official-auth",
+              label: "官方账号登录残留（auth.json / 钥匙串）",
+              status:
+                res.authJsonHasOfficialOauth || res.keyringStatus === "found"
+                  ? "fail"
+                  : "warn",
+              detail: `${authIssues.join("；")}。点击「一键净化」可安全暂存官方登录（切回官方可无损还原，绝不删对话）。`,
+              action: "purify",
+            });
+          } else {
+            items.push({
+              id: "official-auth",
+              label: "官方账号登录残留（auth.json / 钥匙串）",
+              status: "pass",
+              detail: res.hasStashedOfficialLogin
+                ? "auth.json 与系统钥匙串均为纯净中转态；原官方登录已安全暂存，切回 OpenAI Official 可无损还原。"
+                : "auth.json 与系统钥匙串未发现官方账号残留。",
+            });
+          }
+        }
+
+        // 2b. config.toml 官方残留键与 active profile 冲突
+        if (
+          onThirdParty &&
+          (res.configOfficialResidualKeys.length > 0 ||
+            res.activeProfileConflicts.length > 0)
+        ) {
+          detectedOfficialResidual = true;
+          const parts: string[] = [];
+          if (res.configOfficialResidualKeys.length > 0) {
+            parts.push(
+              `残留官方键：${res.configOfficialResidualKeys.join("、")}`,
+            );
+          }
+          if (res.activeProfileConflicts.length > 0) {
+            parts.push(
+              `Profile 覆盖冲突：${res.activeProfileConflicts.join("、")}`,
+            );
+          }
+          items.push({
+            id: "official-config",
+            label: "config.toml 官方残留键 / Profile 冲突",
+            status: "fail",
+            detail: `${parts.join("；")}。`,
+            action:
+              res.configOfficialResidualKeys.length > 0 ? "purify" : undefined,
+          });
+        } else {
+          items.push({
+            id: "official-config",
+            label: "config.toml 官方残留键 / Profile 冲突",
+            status: "pass",
+            detail:
+              "未检测到 forced_login_method / chatgpt_base_url / keyring 等冲突键。",
+          });
+        }
+
+        // 2c. 后台常驻守护进程与双 App 共存
+        if (res.daemonRunning || res.coexistingLegacyCodexAppRunning) {
+          const procNotes: string[] = [];
+          if (res.daemonRunning) {
+            procNotes.push(
+              "检测到常驻 codex app-server 守护进程在运行（可能缓存旧认证/旧模型目录）",
+            );
+          }
+          if (res.coexistingLegacyCodexAppRunning) {
+            procNotes.push(
+              "检测到旧版 Codex.app 与 ChatGPT.app 同时运行（可能互相回写旧配置）",
+            );
+          }
+          items.push({
+            id: "background-daemon",
+            label: "后台常驻进程（app-server / 双 App）",
+            status: "warn",
+            detail: `${procNotes.join("；")}。点击「重启 ChatGPT」将自动一并清理重启。`,
+            action: "restartApp",
+          });
+        } else {
+          items.push({
+            id: "background-daemon",
+            label: "后台常驻进程（app-server / 双 App）",
+            status: "pass",
+            detail: "未发现冲突的常驻守护进程或双 App 共存。",
+          });
+        }
+      }
+      setHasOfficialResidual(detectedOfficialResidual);
 
       // 2. 本地 config.toml / auth.json 一致性
       if (liveResult.status === "fulfilled" && liveResult.value) {
@@ -477,7 +607,8 @@ export function CodexIxControls({
             id: "env",
             label: "系统环境变量冲突",
             status: "pass",
-            detail: "未发现覆盖 Codex 的系统环境变量（如 OPENAI_API_KEY）。",
+            detail:
+              "未发现覆盖 Codex 的环境变量（OPENAI_*、CODEX_API_KEY、CODEX_HOME、CHATGPT_BASE_URL）。",
           });
         } else {
           const names = Array.from(
@@ -575,12 +706,46 @@ export function CodexIxControls({
     }
   }, [currentId, diagReapplying, handleCodexQuickConfigured, runDiagnostics]);
 
+  const handlePurifyOfficialResidual = useCallback(async () => {
+    if (diagPurifying) return;
+    setDiagPurifying(true);
+    try {
+      const result = await settingsApi.purifyCodexOfficialResidual();
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["settings"] }),
+        handleCodexQuickConfigured(),
+      ]);
+      if (result.warning) {
+        toast.warning(result.warning);
+      } else {
+        toast.success(
+          result.stashedOfficialLogin
+            ? "已净化官方登录残留（原官方登录已安全暂存，切回官方可无损还原），请重启客户端并新建对话"
+            : "已净化官方残留并刷新配置，请重启客户端并新建对话",
+        );
+      }
+      await runDiagnostics();
+    } catch (error) {
+      console.error("[Diagnostics] Failed to purify official residual:", error);
+      toast.error(
+        typeof error === "string"
+          ? error
+          : error instanceof Error
+            ? error.message
+            : "净化官方残留失败，请重试",
+      );
+    } finally {
+      setDiagPurifying(false);
+    }
+  }, [diagPurifying, handleCodexQuickConfigured, queryClient, runDiagnostics]);
+
   const codexQuickSetup =
     appId === "codex" ? (
       <CodexIxQuickSetup
         slot={slot}
         providers={providers}
         currentId={currentId}
+        isProxyMode={isProxyMode}
         onApplied={(selection) => {
           setAppliedSelection(selection);
           setRestartError(null);
@@ -624,9 +789,23 @@ export function CodexIxControls({
               </span>
             )}
             {isRestarting
-              ? "正在重启客户端并校验配置，请稍候完成后再关闭窗口…"
+              ? "正在重启客户端并同步清理后台守护进程，请稍候完成后再关闭窗口…"
               : "请先保存工作，再选择正在使用的应用。"}
           </DialogDescription>
+          {!isRestarting && (
+            <ul className="space-y-1 rounded-md border border-border bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
+              <li>
+                1. 如 ChatGPT App 内仍显示原官方账号，请先在 App 内点一次「退出登录」。
+              </li>
+              <li>
+                2. 点击下方「重启 ChatGPT（含 Codex）」会同步停止并重启后台{" "}
+                <code className="font-mono text-[11px]">app-server</code> 守护进程。
+              </li>
+              <li>
+                3. 重启后请<strong className="font-medium text-foreground">新建对话</strong>，勿在原官方账号的旧对话中直接续聊。
+              </li>
+            </ul>
+          )}
           {restartError && (
             <div className="rounded-md border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-600 dark:text-red-400">
               {restartError}
@@ -675,10 +854,10 @@ export function CodexIxControls({
             Codex 环境一键诊断
           </DialogTitle>
           <DialogDescription>
-            自动核对当前 Key、本地配置文件、环境变量冲突与中转线路连通性。
+            自动核对当前 Key、官方账号残留（auth.json / 系统钥匙串 / config.toml）、后台守护进程、环境变量冲突与中转线路连通性。
           </DialogDescription>
 
-          <div className="space-y-2.5 text-xs">
+          <div className="max-h-[55vh] space-y-2.5 overflow-y-auto pr-1 text-xs">
             {diagRunning && diagItems.length === 0 ? (
               <div className="flex items-center justify-center gap-2 py-8 text-muted-foreground">
                 <Loader2 className="size-4 animate-spin" />
@@ -707,6 +886,31 @@ export function CodexIxControls({
                       </div>
                     </div>
                   </div>
+                  {item.action === "purify" && (
+                    <Button
+                      size="sm"
+                      variant="default"
+                      className="h-7 shrink-0 text-xs"
+                      disabled={diagPurifying}
+                      onClick={() => void handlePurifyOfficialResidual()}
+                    >
+                      {diagPurifying ? "净化中…" : "一键净化"}
+                    </Button>
+                  )}
+                  {item.action === "restartApp" && (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      className="h-7 shrink-0 text-xs"
+                      disabled={isRestarting}
+                      onClick={() => {
+                        setDiagOpen(false);
+                        void handleRestartApp();
+                      }}
+                    >
+                      重启客户端
+                    </Button>
+                  )}
                   {item.action === "reapply" && (
                     <Button
                       size="sm"
@@ -735,19 +939,40 @@ export function CodexIxControls({
           </div>
 
           <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              disabled={diagRunning}
-              onClick={() => void runDiagnostics()}
-              className="gap-1.5"
-            >
-              <RefreshCw
-                className={cn("size-3.5", diagRunning && "animate-spin")}
-              />
-              重新检测
-            </Button>
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={diagRunning}
+                onClick={() => void runDiagnostics()}
+                className="gap-1.5"
+              >
+                <RefreshCw
+                  className={cn("size-3.5", diagRunning && "animate-spin")}
+                />
+                重新检测
+              </Button>
+              {hasOfficialResidual && (
+                <Button
+                  type="button"
+                  variant="default"
+                  size="sm"
+                  disabled={diagPurifying}
+                  onClick={() => void handlePurifyOfficialResidual()}
+                  className="gap-1.5"
+                >
+                  {diagPurifying ? (
+                    <Loader2 className="size-3.5 animate-spin" />
+                  ) : (
+                    <ShieldAlert className="size-3.5" />
+                  )}
+                  {diagPurifying
+                    ? "净化中…"
+                    : "一键净化官方残留（不删对话）"}
+                </Button>
+              )}
+            </div>
             <div className="flex items-center gap-2">
               <Button
                 type="button"

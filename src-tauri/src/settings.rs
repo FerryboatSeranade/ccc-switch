@@ -394,6 +394,11 @@ pub struct LocalMigrations {
     /// 之后用户再关掉就以用户为准。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_quota_protection_default_on_v1: Option<bool>,
+    /// 「非接管切换时保留官方登录」改回默认关闭的一次性迁移：v4.0.57–v4.0.65 默认开启并
+    /// 整块持久化了 `true`，会导致官方账号 OAuth 凭据残留在 auth.json 里与中转 Key 冲突。
+    /// 没有这个标记的旧版设置一律迁移回 `false` 一次，之后用户手动重新开启则以用户为准。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_preserve_official_auth_default_off_v1: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -600,6 +605,9 @@ pub struct AppSettings {
     /// many users do not want to chase every release).
     #[serde(default)]
     pub check_tool_updates_on_startup: bool,
+    /// 启动时自动在后台检查 CodexSwitch 自身的新版本并主动提示更新（默认开启）。
+    #[serde(default = "default_true")]
+    pub check_app_updates_on_startup: bool,
     /// 自动下载 CC Switch 新版本，下好后问用户要不要安装（默认关）。设备级，不随云同步。
     #[serde(default)]
     pub auto_update_enabled: bool,
@@ -608,7 +616,9 @@ pub struct AppSettings {
     #[serde(default)]
     pub native_tray_menu: bool,
     /// Keep Codex ChatGPT login material in auth.json when switching to third-party providers.
-    #[serde(default = "default_true")]
+    /// Opt-in: defaults to false so third-party / IX switches cleanly stash official OAuth
+    /// credentials and write a pure API-key auth.json.
+    #[serde(default)]
     pub preserve_codex_official_auth_on_switch: bool,
     /// Pre-exhaustion protection for ChatGPT requests passing through the Codex proxy.
     #[serde(default)]
@@ -906,9 +916,10 @@ impl Default for AppSettings {
             show_profile_switcher: false,
             show_provider_search: true,
             check_tool_updates_on_startup: false,
+            check_app_updates_on_startup: true,
             auto_update_enabled: false,
             native_tray_menu: false,
-            preserve_codex_official_auth_on_switch: true,
+            preserve_codex_official_auth_on_switch: false,
             codex_quota_protection: CodexQuotaProtection::default(),
             codex_proxy_without_official_login: false,
             unify_codex_session_history: true,
@@ -1228,6 +1239,10 @@ impl AppSettings {
         if migrations.codex_quota_protection_default_on_v1.is_none() {
             migrations.codex_quota_protection_default_on_v1 = Some(true);
             self.codex_quota_protection.enabled = true;
+        }
+        if migrations.codex_preserve_official_auth_default_off_v1.is_none() {
+            migrations.codex_preserve_official_auth_default_off_v1 = Some(true);
+            self.preserve_codex_official_auth_on_switch = false;
         }
     }
 }
@@ -2917,6 +2932,38 @@ mod tests {
         );
         let entries = fs::read_dir(dir.path()).expect("read dir").count();
         assert_eq!(entries, 1, "no temp or backup files left behind");
+    }
+
+    #[test]
+    fn legacy_preserve_codex_official_auth_migrates_once_to_false_on_load() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("settings.json");
+
+        // 模拟 v4.0.57–v4.0.65 老用户落盘的 settings.json：preserveCodexOfficialAuthOnSwitch=true 且无迁移标记
+        fs::write(
+            &path,
+            r#"{"preserveCodexOfficialAuthOnSwitch": true}"#,
+        )
+        .expect("write legacy settings");
+
+        let mut loaded = load_settings_from_path(&path).settings;
+        loaded.apply_load_migrations();
+        assert!(!loaded.preserve_codex_official_auth_on_switch);
+        assert_eq!(
+            loaded
+                .local_migrations
+                .as_ref()
+                .and_then(|m| m.codex_preserve_official_auth_default_off_v1),
+            Some(true)
+        );
+        assert!(loaded.check_app_updates_on_startup);
+
+        // 用户明确手动重新开启并保存后，再次加载必须尊重用户的显式选择 true
+        loaded.preserve_codex_official_auth_on_switch = true;
+        write_settings_to_path(&path, &loaded, &AtomicBool::new(false)).expect("save");
+        let mut reloaded = load_settings_from_path(&path).settings;
+        reloaded.apply_load_migrations();
+        assert!(reloaded.preserve_codex_official_auth_on_switch);
     }
 
     #[test]

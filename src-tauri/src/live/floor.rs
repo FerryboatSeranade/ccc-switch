@@ -148,6 +148,22 @@ pub const CODEX_FLOOR_NESTED: &[&[&str]] = &[
     &["memories", "consolidation_model"],
 ];
 
+/// Codex 官方账号专属顶层键：在 `preserve == false` 切往第三方/IX 时暂存并剥离，
+/// 切回 `OpenAI Official` 时从 `codex-login-stash.json` 原样还原，防止残留的官方
+/// 登录策略或端点覆盖中转路由。
+pub const CODEX_OFFICIAL_CONFIG_KEYS: &[&str] = &[
+    "forced_login_method",
+    "forced_chatgpt_workspace_id",
+    "chatgpt_base_url",
+    "preferred_auth_method",
+    "service_tier",
+];
+
+/// Codex CLI 凭据存储模式键：切往第三方/IX 且 `preserve == false` 时强制置为 `"file"`，
+/// 防止 Codex 从系统钥匙串 / Windows 凭据管理器读取旧官方 OAuth 凭据；切回官方卡时
+/// 还原用户原值。
+pub const CODEX_CLI_AUTH_STORE_KEY: &str = "cli_auth_credentials_store";
+
 /// CC Switch 写进 Codex live 的供应商表。
 pub const CODEX_PROVIDER_TABLE: &[&str] = &["model_providers", "custom"];
 

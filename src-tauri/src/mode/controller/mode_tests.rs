@@ -2210,7 +2210,10 @@ async fn codex_keyring_logins_keep_requires_openai_auth_on_the_preservation_sett
             Some(preserve),
             "the login lives in the keyring, auth.json says nothing (preserve={preserve})"
         );
-        assert_eq!(doc["cli_auth_credentials_store"].as_str(), Some("keyring"));
+        assert_eq!(
+            doc["cli_auth_credentials_store"].as_str(),
+            Some(if preserve { "keyring" } else { "file" })
+        );
     }
 }
 

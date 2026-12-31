@@ -1284,6 +1284,224 @@ pub async fn restart_chatgpt_app(
     restart_chatgpt_app_impl(state.inner()).await
 }
 
+/// 供 `commands::desktop_app::restart_desktop_app("codex")` 复用的统一重启入口，
+/// 确保所有桌面端重启按钮都执行一致的守护进程清理 + 配置重投影。
+pub(crate) async fn restart_chatgpt_app_for_desktop(
+    state: &crate::store::AppState,
+) -> Result<CodexAppRestartResult, String> {
+    restart_chatgpt_app_impl(state).await
+}
+
+/// 停止常驻的 `codex app-server --managed-daemon`（尽力而为，不阻断桌面端重启）。
+fn stop_codex_app_server_daemon_best_effort() {
+    match crate::services::provider::codex_client_catalog::stop_daemon() {
+        Ok(true) => log::info!("已停止常驻 codex app-server 守护进程"),
+        Ok(false) => {}
+        Err(err) => log::warn!("停止 codex app-server 守护进程失败（将继续重启客户端）: {err}"),
+    }
+}
+
+/// Codex 官方账号残留体检结果（前端「环境诊断」弹窗用）。
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexResidualDiagnostics {
+    pub preserve_official_auth_enabled: bool,
+    pub auth_json_has_official_oauth: bool,
+    pub auth_json_mixed_with_api_key: bool,
+    pub auth_mode: Option<String>,
+    /// `"found"` | `"missing"` | `"unavailable"`
+    pub keyring_status: String,
+    pub config_official_residual_keys: Vec<String>,
+    pub active_profile_conflicts: Vec<String>,
+    pub daemon_running: bool,
+    pub coexisting_legacy_codex_app_running: bool,
+    pub has_stashed_official_login: bool,
+    pub current_provider_is_official: bool,
+    pub is_proxy_mode: bool,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexPurifyResult {
+    pub purified: bool,
+    pub stashed_official_login: bool,
+    pub daemon_stopped: bool,
+    pub models_cache_cleared: bool,
+    pub warning: Option<String>,
+}
+
+/// 体检当前 Codex 环境是否存在官方 ChatGPT 账号残留状态（绝不输出任何 Token/Key 明文）。
+#[tauri::command]
+pub async fn get_codex_residual_diagnostics(
+    state: tauri::State<'_, crate::store::AppState>,
+) -> Result<CodexResidualDiagnostics, String> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || inspect_codex_residual_diagnostics(&state))
+        .await
+        .map_err(|e| format!("Codex 残留体检任务失败: {e}"))?
+}
+
+fn inspect_codex_residual_diagnostics(
+    state: &crate::store::AppState,
+) -> Result<CodexResidualDiagnostics, String> {
+    let preserve_official_auth_enabled = crate::settings::preserve_codex_official_auth_on_switch();
+    let is_proxy_mode = crate::mode::current::is_proxy(&AppType::Codex);
+    let current_provider_is_official = crate::mode::current::provider_for(
+        &state.db,
+        &AppType::Codex,
+        crate::mode::current::Purpose::InUse,
+    )
+    .ok()
+    .flatten()
+    .and_then(|id| {
+        state
+            .db
+            .get_provider_rows(&AppType::Codex)
+            .ok()
+            .and_then(|rows| rows.get(&id).ok().flatten().cloned())
+    })
+    .is_some_and(|provider| crate::services::provider::codex_direct::is_official(&provider));
+
+    let auth_path = crate::codex_config::get_codex_auth_path();
+    let live_auth: Option<serde_json::Value> = std::fs::read(&auth_path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+    let auth_mode = live_auth
+        .as_ref()
+        .and_then(crate::codex_config::codex_auth_resolved_mode_label)
+        .map(str::to_string);
+    let has_oauth_tokens = live_auth
+        .as_ref()
+        .is_some_and(crate::codex_config::codex_auth_has_usable_oauth_tokens);
+    let has_api_key = live_auth
+        .as_ref()
+        .and_then(crate::codex_config::extract_codex_auth_api_key)
+        .is_some();
+    let auth_json_has_official_oauth =
+        has_oauth_tokens || auth_mode.as_deref() == Some("chatgpt");
+    let auth_json_mixed_with_api_key = has_oauth_tokens && has_api_key;
+
+    let codex_dir = crate::codex_config::get_codex_config_dir();
+    let keyring_status = match crate::services::codex_keyring::read(&codex_dir) {
+        crate::services::codex_keyring::KeyringRead::Found(val)
+            if crate::codex_config::codex_auth_has_credential_login_material(&val) =>
+        {
+            "found".to_string()
+        }
+        crate::services::codex_keyring::KeyringRead::Found(_)
+        | crate::services::codex_keyring::KeyringRead::Missing => "missing".to_string(),
+        crate::services::codex_keyring::KeyringRead::Unavailable(_) => "unavailable".to_string(),
+    };
+
+    let config_text = crate::services::provider::codex_direct::read_config_text();
+    let config_official_residual_keys =
+        crate::codex_config::codex_config_official_residual_keys(&config_text);
+    let active_profile_conflicts =
+        crate::codex_config::codex_config_active_profile_conflicts(&config_text);
+
+    let daemon_running = crate::services::provider::codex_client_catalog::is_daemon_running();
+    #[cfg(target_os = "macos")]
+    let coexisting_legacy_codex_app_running = resolve_chatgpt_app_path().is_some()
+        && resolve_codex_app_path().is_some()
+        && codex_app_has_processes(resolve_codex_app_path().as_deref()).unwrap_or(false);
+    #[cfg(not(target_os = "macos"))]
+    let coexisting_legacy_codex_app_running = false;
+
+    let stash_path = crate::live::engine::DeviceStore::for_device().file("codex-login-stash.json");
+    let has_stashed_official_login = std::fs::read(&stash_path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .is_some_and(|val| {
+            val.get("logins")
+                .and_then(|l| l.as_object())
+                .is_some_and(|m| !m.is_empty())
+                || val
+                    .get("keyring_auth")
+                    .is_some_and(|k| !k.is_null())
+        });
+
+    Ok(CodexResidualDiagnostics {
+        preserve_official_auth_enabled,
+        auth_json_has_official_oauth,
+        auth_json_mixed_with_api_key,
+        auth_mode,
+        keyring_status,
+        config_official_residual_keys,
+        active_profile_conflicts,
+        daemon_running,
+        coexisting_legacy_codex_app_running,
+        has_stashed_official_login,
+        current_provider_is_official,
+        is_proxy_mode,
+    })
+}
+
+/// 一键净化 Codex 官方登录残留（绝不触碰历史对话、sessions、state_*.sqlite 或 Application Support）：
+/// 1) 关闭 `preserve_codex_official_auth_on_switch`；
+/// 2) 停止常驻 `codex app-server --managed-daemon`；
+/// 3) 以当前第三方/IX 供应商重新投影配置，将原官方 auth.json / Keyring / config.toml 官方键
+///    完整暂存至 `codex-login-stash.json`（切回官方卡可无损还原），写出纯净 `apikey` auth.json
+///    与 `cli_auth_credentials_store = "file"`，并清除纯缓存 `models_cache.json`。
+#[tauri::command]
+pub async fn purify_codex_official_residual(
+    state: tauri::State<'_, crate::store::AppState>,
+) -> Result<CodexPurifyResult, String> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || purify_codex_official_residual_impl(&state))
+        .await
+        .map_err(|e| format!("净化 Codex 官方残留任务失败: {e}"))?
+}
+
+fn purify_codex_official_residual_impl(
+    state: &crate::store::AppState,
+) -> Result<CodexPurifyResult, String> {
+    let mut settings = crate::settings::get_settings();
+    if settings.preserve_codex_official_auth_on_switch {
+        settings.preserve_codex_official_auth_on_switch = false;
+        crate::settings::update_settings(settings)
+            .map_err(|e| format!("关闭保留官方登录开关失败: {e}"))?;
+    }
+
+    let daemon_stopped =
+        crate::services::provider::codex_client_catalog::stop_daemon().unwrap_or(false);
+
+    crate::services::provider::ProviderService::sync_current_codex_provider_for_external_restart(
+        state,
+    )
+    .map_err(|e| format!("重投影当前 Codex 供应商失败: {e}"))?;
+
+    let cache_path = crate::codex_config::get_codex_models_cache_path();
+    let models_cache_cleared = match std::fs::remove_file(&cache_path) {
+        Ok(()) => true,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(err) => {
+            log::warn!("清理 models_cache.json 失败: {err}");
+            false
+        }
+    };
+
+    let after = inspect_codex_residual_diagnostics(state)?;
+    let warning = if after.keyring_status == "unavailable" {
+        Some(
+            "系统钥匙串/凭据管理器访问受限，如仍显示官方登录，请在终端执行一次 codex logout"
+                .to_string(),
+        )
+    } else if after.keyring_status == "found" {
+        Some("系统钥匙串中仍检测到官方凭据，请在终端执行一次 codex logout".to_string())
+    } else {
+        None
+    };
+
+    Ok(CodexPurifyResult {
+        purified: !after.auth_json_has_official_oauth
+            && after.config_official_residual_keys.is_empty(),
+        stashed_official_login: after.has_stashed_official_login,
+        daemon_stopped,
+        models_cache_cleared,
+        warning,
+    })
+}
+
 /// ChatGPT/Codex 会在退出时回写部分本地状态。必须等旧进程完全退出后，再以
 /// 当前供应商为 SSOT 重投影认证和路由，最后启动新进程，避免旧状态覆盖新 Key。
 fn sync_current_codex_provider_before_external_launch(
@@ -1310,9 +1528,73 @@ fn restart_chatgpt_or_codex_app_macos(
     state: &crate::store::AppState,
 ) -> Result<CodexAppRestartResult, String> {
     if resolve_chatgpt_app_path().is_some() {
+        // macOS 上若同时装有 ChatGPT.app 和旧版 Codex.app，两者共享 ~/.codex；
+        // 必须先把旧版 Codex.app 也关闭，避免它回写缓存的旧认证。
+        if let Some(legacy_codex_path) = resolve_codex_app_path() {
+            let _ = quit_and_wait_macos_codex_app(&legacy_codex_path);
+        }
         restart_chatgpt_app_macos(state)
     } else {
         restart_codex_app_macos(state)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn quit_and_wait_macos_codex_app(app_path: &std::path::Path) -> Result<(), String> {
+    let had_processes = codex_app_has_processes(Some(app_path)).unwrap_or(false);
+    let was_running = codex_app_is_running().unwrap_or(had_processes);
+    if !was_running && !had_processes {
+        return Ok(());
+    }
+    if let Err(err) = quit_codex_app() {
+        log::warn!("Legacy Codex App graceful quit failed, will signal processes: {err}");
+    }
+    if !wait_for_codex_process_state(Some(app_path), false, std::time::Duration::from_secs(5))? {
+        signal_codex_app_processes(Some(app_path), "-TERM")?;
+        if !wait_for_codex_process_state(Some(app_path), false, std::time::Duration::from_secs(6))?
+        {
+            signal_codex_app_processes(Some(app_path), "-KILL")?;
+            let _ = wait_for_codex_process_state(
+                Some(app_path),
+                false,
+                std::time::Duration::from_secs(3),
+            );
+        }
+    }
+    Ok(())
+}
+
+/// 关闭位于 `~/.codex/plugins/.plugin-appserver` 下的常驻插件 app-server（不归 .app bundle 管）。
+#[cfg(target_os = "macos")]
+fn stop_macos_plugin_app_servers_best_effort() {
+    let marker = crate::codex_config::get_codex_config_dir()
+        .join("plugins")
+        .join(".plugin-appserver")
+        .to_string_lossy()
+        .into_owned();
+    let Ok(output) = std::process::Command::new("ps")
+        .args(["ax", "-o", "pid=,args="])
+        .output()
+    else {
+        return;
+    };
+    if !output.status.success() {
+        return;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let pids: Vec<String> = stdout
+        .lines()
+        .filter(|line| line.contains(&marker) && line.contains("app-server"))
+        .filter_map(|line| {
+            let pid = line.trim_start().split_once(char::is_whitespace)?.0;
+            pid.parse::<u32>().ok().map(|p| p.to_string())
+        })
+        .collect();
+    if !pids.is_empty() {
+        let _ = std::process::Command::new("kill")
+            .arg("-TERM")
+            .args(&pids)
+            .output();
     }
 }
 
@@ -1352,6 +1634,8 @@ fn restart_chatgpt_app_macos(
         }
     }
 
+    stop_macos_plugin_app_servers_best_effort();
+    stop_codex_app_server_daemon_best_effort();
     sync_current_codex_provider_before_external_launch(state)?;
     launch_chatgpt_app(app_path.as_deref())?;
     if !wait_for_chatgpt_process_state(
@@ -1536,6 +1820,8 @@ fn restart_codex_app_macos(
         }
     }
 
+    stop_macos_plugin_app_servers_best_effort();
+    stop_codex_app_server_daemon_best_effort();
     sync_current_codex_provider_before_external_launch(state)?;
     launch_codex_app(app_path.as_deref())?;
     if !wait_for_codex_process_state(
@@ -1755,6 +2041,7 @@ fn restart_chatgpt_or_codex_app_windows_with_target(
         quit_windows_codex_desktop_processes(&running_processes)?;
     }
 
+    stop_codex_app_server_daemon_best_effort();
     sync_current_codex_provider_before_external_launch(state)?;
     let process_baseline = windows_codex_desktop_process_snapshot()?;
     start_windows_app(launch_target, "ChatGPT/Codex App")?;
@@ -2743,6 +3030,7 @@ fn restart_chatgpt_or_codex_app_linux(
         }
     }
 
+    stop_codex_app_server_daemon_best_effort();
     sync_current_codex_provider_before_external_launch(state)?;
     let mut child = command
         .stdin(std::process::Stdio::null())
@@ -2876,6 +3164,7 @@ fn restart_vscode_impl(state: &crate::store::AppState) -> Result<CodexAppRestart
         }
     }
 
+    stop_codex_app_server_daemon_best_effort();
     sync_ix_before_vscode_launch(state)?;
     let output = std::process::Command::new("open")
         .args(["-b", "com.microsoft.VSCode"])
@@ -2956,6 +3245,7 @@ fn restart_vscode_impl(state: &crate::store::AppState) -> Result<CodexAppRestart
         }
     }
 
+    stop_codex_app_server_daemon_best_effort();
     sync_ix_before_vscode_launch(state)?;
     let app_path = resolve_windows_vscode_path();
     match app_path.as_deref() {

@@ -703,6 +703,7 @@ export function SettingsPage({
         return (
           <AboutSection
             isPortable={isPortable}
+            checkAppUpdatesOnStartup={settings?.checkAppUpdatesOnStartup ?? true}
             autoUpdateEnabled={settings?.autoUpdateEnabled ?? false}
             onAutoSave={handleAutoSave}
           />

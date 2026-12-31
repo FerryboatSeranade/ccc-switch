@@ -5317,7 +5317,15 @@
     "installNow": "安装并重启",
     "installFailed": "安装更新失败",
     "downloadingInline": "正在后台下载新版本…",
-    "downloadedInline": "已下载完毕"
+    "downloadedInline": "已下载完毕",
+    "checkOnStartup": "启动时自动检查更新",
+    "checkOnStartupHelp": "应用启动后在后台静默检查新版本，发现更新时主动弹出提示；关闭后仅手动点击「检查更新」时联网查询。",
+    "availableTitle": "发现新版本 v{{version}}",
+    "updateNow": "立即更新",
+    "openReleasePage": "发布页 / 备用下载",
+    "remindLater": "稍后提醒",
+    "skipVersion": "跳过此版本",
+    "downloadingPercent": "正在下载更新… {{percent}}%"
   },
   "unreadableEntry": {
     "title": "「{{name}}」的数据无法读取",

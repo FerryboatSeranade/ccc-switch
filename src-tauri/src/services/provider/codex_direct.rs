@@ -23,11 +23,12 @@ use crate::codex_config::{
     plan_codex_stack_catalog, CodexCatalogRow, CodexStackCatalogMember, CodexStackRoute,
 };
 use crate::codex_config::{
-    codex_auth_has_credential_login_material, codex_config_auth_store_mode,
-    codex_disables_web_search, codex_live_auth_is_managed_chatgpt_login,
-    codex_managed_oauth_marker_bytes, extract_codex_auth_api_key, get_codex_auth_path,
-    get_codex_config_path, get_codex_managed_oauth_live_auth_marker_path,
-    get_codex_model_catalog_path, plan_codex_model_catalog, CodexAuthStoreMode,
+    codex_auth_has_credential_login_material, codex_auth_resolved_mode_label,
+    codex_config_auth_store_mode, codex_disables_web_search,
+    codex_live_auth_is_managed_chatgpt_login, codex_managed_oauth_marker_bytes,
+    extract_codex_auth_api_key, get_codex_auth_path, get_codex_config_dir, get_codex_config_path,
+    get_codex_managed_oauth_live_auth_marker_path, get_codex_model_catalog_path,
+    get_codex_models_cache_path, plan_codex_model_catalog, CodexAuthStoreMode,
 };
 use crate::config::sorted_json_bytes;
 use crate::database::Database;
@@ -305,6 +306,7 @@ fn predicted_auth(
         live_is_managed: live_is_managed(prepared, live.as_ref()),
         third_party_keys: &planned.retired_keys,
         leaving_official: planned.leaving_official.as_ref(),
+        leaving_third_party: planned.leaving_third_party,
         target: auth_target(&planned.auth, op::SWITCH),
         stash,
         now: chrono::Utc::now().timestamp(),
@@ -424,6 +426,11 @@ pub(super) fn exclusive_of(
     projection: &CodexProjection,
 ) -> Vec<(String, TomlValue)> {
     let mut exclusive = projection.exclusive.clone();
+    if provider.settings_config["__ccSwitchProviderType"] == "ix_gogoai" {
+        exclusive.retain(|(key, _)| key != "web_search");
+        exclusive.push(("web_search".to_string(), TomlValue::from("live")));
+        return exclusive;
+    }
     let profile = crate::proxy::providers::resolve_codex_catalog_tool_profile(provider);
     if codex_disables_web_search(
         &provider.settings_config,
@@ -575,6 +582,25 @@ fn row_facts(db: &Database) -> Result<RowFacts, AppError> {
                 id: "OpenAI".into(),
                 base_url: "https://code.gogoais.com/v1".into(),
             });
+            // IX 用户可能切换过其他备用线路（如 https://xx.gogoais.com/v1）：
+            // 把当前行实际的 base_url 也登记进 retired，确保切回 OpenAI Official 时
+            // 彻底删掉 `[model_providers.OpenAI]` 及其 `experimental_bearer_token`。
+            if let Some(actual_url) = base_url_of("OpenAI")
+                .or_else(|| base_url_of(ROUTE_ID))
+                .or_else(|| {
+                    provider
+                        .settings_config
+                        .get("config")
+                        .and_then(Value::as_str)
+                        .and_then(crate::codex_config::extract_codex_base_url)
+                })
+                .filter(|url| !url.is_empty() && url != "https://code.gogoais.com/v1")
+            {
+                facts.retired.push(KnownTable {
+                    id: "OpenAI".into(),
+                    base_url: actual_url,
+                });
+            }
         }
         if let Some((id, base_url)) = selector.and_then(|id| Some((id, base_url_of(id)?))) {
             facts.retired.push(KnownTable {
@@ -627,6 +653,8 @@ pub(crate) struct Planned {
     auth: AuthGoal,
     /// 切走的是没绑托管账号的官方卡：它行里的 `auth`。
     leaving_official: Option<Value>,
+    /// 当前是否正从第三方 / IX 供应商离开（防止重复应用配置时纯 API Key 覆盖已暂存的官方登录）。
+    leaving_third_party: bool,
     retired_keys: Vec<String>,
     official_logins: Vec<Value>,
     /// 目录里的官方行取自哪个登录的官方列表：拿写锁后和实际的目标登录核对。
@@ -902,7 +930,7 @@ pub(crate) fn plan(
             let template = include_str!("../../../../src/config/ixCodex.toml")
                 .parse::<toml_edit::DocumentMut>().expect("valid bundled IX template");
             for (key, item) in template.iter() {
-                if key != "model_provider" {
+                if key != "model_provider" && key != "disable_response_storage" {
                     if let Some(value) = item.as_value() {
                         top.retain(|(name, _)| name != key);
                         exclusive.retain(|(name, _)| name != key);
@@ -915,7 +943,11 @@ pub(crate) fn plan(
                             ),
                             _ => value.clone(),
                         };
-                        top.push((key.into(), setting));
+                        if key == "web_search" {
+                            exclusive.push((key.into(), setting));
+                        } else {
+                            top.push((key.into(), setting));
+                        }
                     }
                 }
             }
@@ -989,6 +1021,7 @@ pub(crate) fn plan(
         .provider()
         .filter(|provider| is_official(provider) && managed_account(provider).is_none())
         .map(row_auth);
+    let leaving_third_party = owner.provider().is_some_and(|provider| !is_official(provider));
 
     let config = CodexConfigPatch {
         top,
@@ -999,6 +1032,8 @@ pub(crate) fn plan(
         route,
         catalog: catalog.is_some(),
         retired: facts.retired,
+        remove_top: Vec::new(),
+        restore_top: Vec::new(),
     };
     let official_login = match &auth {
         AuthGoal::Official(row_auth) => codex_login::official_login_requirement(row_auth),
@@ -1037,6 +1072,7 @@ pub(crate) fn plan(
         catalog,
         auth,
         leaving_official,
+        leaving_third_party,
         retired_keys: facts.third_party_keys,
         official_logins: facts.official_logins,
         native_identity: prepared
@@ -1505,8 +1541,9 @@ pub(crate) fn run_with_edits(
         live_is_managed,
         third_party_keys: &planned.retired_keys,
         leaving_official: planned.leaving_official.as_ref(),
+        leaving_third_party: planned.leaving_third_party,
         target: auth_target(&planned.auth, op),
-        stash,
+        stash: stash.clone(),
         now: chrono::Utc::now().timestamp(),
     });
     if let Some(key) = &planned.ix_api_key {
@@ -1520,6 +1557,101 @@ pub(crate) fn run_with_edits(
         )?));
     }
     let config_text = read_config_text();
+    let codex_dir = get_codex_config_dir();
+    let mut working_stash = auth_plan.stash.clone().unwrap_or(stash);
+    let mut stash_dirty = auth_plan.stash.is_some();
+    let mut delete_keyring_after_commit = false;
+    let mut config = planned.config;
+
+    // 切往第三方/IX 且不保留官方登录：
+    // 1) 从系统钥匙串/Windows 凭据管理器读取官方 `"Codex Auth"` 凭据，若存在有效官方登录则
+    //    先 0600 暂存进 `codex-login-stash.json`，待文件事务提交成功后再删除钥匙串条目；
+    // 2) 暂存并剥离 `config.toml` 中残留的官方策略键，并显式写入 `cli_auth_credentials_store = "file"`。
+    if matches!(planned.auth, AuthGoal::ThirdParty) && !preserve {
+        match crate::services::codex_keyring::read(&codex_dir) {
+            crate::services::codex_keyring::KeyringRead::Found(kr_auth) => {
+                if codex_auth_has_credential_login_material(&kr_auth) {
+                    if working_stash.stash_keyring_if_official(&kr_auth) {
+                        stash_dirty = true;
+                    }
+                    delete_keyring_after_commit = true;
+                } else if crate::codex_config::codex_live_auth_is_stale_third_party_residue(
+                    &kr_auth,
+                ) && extract_codex_auth_api_key(&kr_auth)
+                    .is_some_and(|key| planned.retired_keys.contains(&key))
+                {
+                    delete_keyring_after_commit = true;
+                }
+            }
+            crate::services::codex_keyring::KeyringRead::Missing => {}
+            crate::services::codex_keyring::KeyringRead::Unavailable(reason) => {
+                log::warn!("切换 Codex 第三方供应商前无法读取系统钥匙串，跳过清理: {reason}");
+            }
+        }
+
+        if let Ok(live_doc) = config_text.parse::<toml_edit::DocumentMut>() {
+            for key in crate::live::floor::CODEX_OFFICIAL_CONFIG_KEYS {
+                if let Some(val) = live_doc.get(key).and_then(Item::as_value) {
+                    if working_stash.stash_official_config_key(key, value_text(val)) {
+                        stash_dirty = true;
+                    }
+                    config.remove_top.push((*key).to_string());
+                }
+            }
+            let store_key = crate::live::floor::CODEX_CLI_AUTH_STORE_KEY;
+            if let Some(val) = live_doc.get(store_key).and_then(Item::as_value) {
+                if val.as_str() != Some("file") || !planned.leaving_third_party {
+                    if working_stash.stash_official_config_key(store_key, value_text(val)) {
+                        stash_dirty = true;
+                    }
+                }
+            }
+        }
+        let store_key = crate::live::floor::CODEX_CLI_AUTH_STORE_KEY;
+        config.exclusive.retain(|(key, _)| key != store_key);
+        config
+            .exclusive
+            .push((store_key.to_string(), TomlValue::from("file")));
+    } else if matches!(planned.auth, AuthGoal::Official(_)) {
+        // 切回官方卡：100% 无损还原之前暂存的官方 `config.toml` 字段与系统钥匙串凭据。
+        let store_key = crate::live::floor::CODEX_CLI_AUTH_STORE_KEY;
+        if let Ok(live_doc) = config_text.parse::<toml_edit::DocumentMut>() {
+            if live_doc.get(store_key).and_then(Item::as_str) == Some("file")
+                && !working_stash.official_config_keys.contains_key(store_key)
+            {
+                config.remove_top.push(store_key.to_string());
+            }
+        }
+        if !working_stash.official_config_keys.is_empty() {
+            let stashed_keys = std::mem::take(&mut working_stash.official_config_keys);
+            for (key, literal) in stashed_keys {
+                if let Ok(val) = literal.parse::<TomlValue>() {
+                    config.restore_top.push((key, val));
+                }
+            }
+            stash_dirty = true;
+        }
+        if let Some(kr_auth) = working_stash.keyring_auth.clone() {
+            match crate::services::codex_keyring::write(&codex_dir, &kr_auth) {
+                Ok(()) => {
+                    working_stash.keyring_auth = None;
+                    stash_dirty = true;
+                }
+                Err(err) => {
+                    log::warn!(
+                        "切回 Codex 官方账号时还原系统钥匙串凭据失败，保留暂存不丢弃: {err}"
+                    );
+                }
+            }
+        }
+    }
+
+    if stash_dirty {
+        auth_plan.stash = Some(LoginStash {
+            initialized: true,
+            ..working_stash
+        });
+    }
     // 目录里的官方行是按拿锁前预测的登录取的：实际的目标登录换了人（Codex 恰好重新登录、
     // settle 补完了上一次操作），就停下，什么都不写。不能换成别的来源：目录已经算进契约。
     // 钥匙串用取完官方行后读到的那次（见 `prepare_official_rows`），不在锁里读。
@@ -1568,7 +1700,6 @@ pub(crate) fn run_with_edits(
             !matches!(planned.auth, AuthGoal::ThirdParty) || preserve
         }
     };
-    let mut config = planned.config;
     if let Some(base_url) = planned.openai_route.filter(|_| login) {
         config.route = RouteWrite::OfficialProxy {
             base_url,
@@ -1666,7 +1797,32 @@ pub(crate) fn run_with_edits(
         });
     }
 
+    let auth_mode_before = live_auth.as_ref().and_then(codex_auth_resolved_mode_label);
+    let auth_after_value = file_after(&auth_plan, live_auth.as_ref());
+    let auth_mode_after = auth_after_value
+        .as_ref()
+        .and_then(codex_auth_resolved_mode_label);
+
     let report = write.run(op, &changes, pending);
+    // 仅在文件事务（含 codex-login-stash.json）落盘成功后，才清理系统钥匙串中的旧官方凭据，
+    // 确保即便失败或崩溃也绝不丢失用户官方登录。
+    if report.is_ok() && delete_keyring_after_commit {
+        if let Err(err) = crate::services::codex_keyring::delete(&codex_dir) {
+            log::warn!("已暂存官方登录但清理系统钥匙串 Codex Auth 条目失败: {err}");
+        }
+    }
+    // auth_mode 发生变化时清除纯缓存文件 models_cache.json（安全可重建），避免残留旧官方模型列表。
+    if report.is_ok() && auth_mode_before != auth_mode_after {
+        let cache_path = get_codex_models_cache_path();
+        if let Err(err) = std::fs::remove_file(&cache_path) {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                log::warn!(
+                    "清理 Codex models_cache.json 失败（{}）: {err}",
+                    cache_path.display()
+                );
+            }
+        }
+    }
     // 按磁盘上的实际内容记新启动的 Codex 会读到的目录：失败时可能已经发布了一部分。
     super::codex_client_catalog::observe(store);
     report

@@ -810,13 +810,23 @@ mod tests {
             crate::settings::reload_settings().unwrap();
             let auth_path = home.join(".codex/auth.json");
             fs::create_dir_all(auth_path.parent().unwrap()).unwrap();
-            for preserve in [true, false] {
+            // 默认配置应当关闭「非接管切换时保留官方登录」，确保默认切换净化为纯 apikey。
+            assert!(
+                !crate::settings::preserve_codex_official_auth_on_switch(),
+                "preserve_codex_official_auth_on_switch must default to false"
+            );
+            for preserve in [false, true] {
                 let mut settings = crate::settings::get_settings();
                 settings.preserve_codex_official_auth_on_switch = preserve;
                 crate::settings::update_settings(settings).unwrap();
                 write_json_file(&auth_path, &json!({
                     "auth_mode": "chatgpt",
-                    "tokens": {"access_token": "oauth", "id_token": "id", "refresh_token": "refresh"}
+                    "tokens": {
+                        "access_token": "oauth",
+                        "id_token": crate::codex_config::test_codex_id_token("user-ix-pref"),
+                        "refresh_token": "refresh",
+                        "account_id": "acct-ix-pref"
+                    }
                 })).unwrap();
                 let mut provider = codex_provider_with_usage(
                     "ix-key",
@@ -858,6 +868,13 @@ mod tests {
                 let selected = if preserve { "gpt-6.3-astra" } else { "gpt-6.1-terra" };
                 assert_eq!(config["model"].as_str(), Some(selected));
                 assert_eq!(config["review_model"].as_str(), Some(selected));
+                assert!(config.get("disable_response_storage").is_none());
+                if !preserve {
+                    assert_eq!(
+                        config["cli_auth_credentials_store"].as_str(),
+                        Some("file")
+                    );
+                }
                 let catalog: Value = read_json_file(&home.join(".codex").join(
                     config["model_catalog_json"].as_str().unwrap()
                 )).unwrap();
@@ -872,6 +889,240 @@ mod tests {
                 assert_eq!(config["features"]["image_generation"].as_bool(), Some(true));
                 assert_eq!(config["model_providers"]["OpenAI"]["requires_openai_auth"].as_bool(), Some(false));
             }
+        });
+    }
+
+    #[test]
+    #[serial]
+    fn official_ix_round_trip_preserves_and_restores_auth_keyring_and_config_losslessly() {
+        with_test_home(|state, home| {
+            crate::settings::reload_settings().unwrap();
+            let keyring = crate::services::codex_keyring::test_support::MockKeyringGuard::install();
+            let codex_dir = home.join(".codex");
+            let auth_path = codex_dir.join("auth.json");
+            let config_path = codex_dir.join("config.toml");
+            let models_cache_path = codex_dir.join("models_cache.json");
+            fs::create_dir_all(&codex_dir).unwrap();
+
+            let official_auth = json!({
+                "auth_mode": "chatgpt",
+                "OPENAI_API_KEY": null,
+                "last_refresh": "2026-12-30T00:00:00Z",
+                "tokens": {
+                    "id_token": crate::codex_config::test_codex_id_token("user-official-rt"),
+                    "access_token": "official-access-token",
+                    "refresh_token": "official-refresh-token",
+                    "account_id": "acct-official-rt"
+                }
+            });
+            let keyring_official_auth = json!({
+                "auth_mode": "chatgpt",
+                "OPENAI_API_KEY": null,
+                "tokens": {
+                    "id_token": crate::codex_config::test_codex_id_token("user-official-rt"),
+                    "access_token": "keyring-access-token",
+                    "refresh_token": "keyring-refresh-token",
+                    "account_id": "acct-official-rt"
+                }
+            });
+            write_json_file(&auth_path, &official_auth).unwrap();
+            keyring.mock.seed(&codex_dir, &keyring_official_auth);
+            fs::write(
+                &config_path,
+                r#"cli_auth_credentials_store = "keyring"
+forced_login_method = "chatgpt"
+forced_chatgpt_workspace_id = "ws-corp-1"
+chatgpt_base_url = "https://chatgpt.com/backend-api/"
+service_tier = "fast"
+"#,
+            )
+            .unwrap();
+            fs::write(&models_cache_path, r#"{"models":[{"slug":"gpt-5.2"}]}"#).unwrap();
+
+            let mut official_provider = Provider::with_id(
+                "codex-official".to_string(),
+                "OpenAI Official".to_string(),
+                json!({ "auth": {}, "config": "" }),
+                None,
+            );
+            official_provider.category = Some("official".to_string());
+            state
+                .db
+                .save_provider(&AppType::Codex, &official_provider)
+                .unwrap();
+            state
+                .db
+                .set_current_provider(&AppType::Codex, &official_provider.id)
+                .unwrap();
+
+            let mut ix_provider = codex_provider_with_usage(
+                "ix-rt",
+                "https://xx.gogoais.com/v1",
+                "sk-ix-route-1",
+                None,
+                None,
+                None,
+            );
+            ix_provider.settings_config["__ccSwitchProviderType"] = json!("ix_gogoai");
+            ix_provider.settings_config["ixModel"] = json!("gpt-6.2-sol");
+            ix_provider.settings_config["ixEffort"] = json!("low");
+            state.db.save_provider(&AppType::Codex, &ix_provider).unwrap();
+
+            // 1. Official -> IX: auth.json 净化为纯 apikey，keyring 清空并暂存，官方 config 键剥离并暂存，models_cache 清理
+            let first_ix_switch =
+                ProviderService::switch(state, AppType::Codex, &ix_provider.id).unwrap();
+            assert!(
+                first_ix_switch.warnings.is_empty(),
+                "IX switch with purified apikey auth.json must not emit false-positive cleanup warnings: {:?}",
+                first_ix_switch.warnings
+            );
+            let auth_on_ix: Value = read_json_file(&auth_path).unwrap();
+            assert_eq!(auth_on_ix["auth_mode"], "apikey");
+            assert_eq!(auth_on_ix["OPENAI_API_KEY"], "sk-ix-route-1");
+            assert!(auth_on_ix.get("tokens").is_none());
+            assert!(auth_on_ix.get("last_refresh").is_none());
+            assert_eq!(keyring.mock.get(&codex_dir), None);
+            assert!(!models_cache_path.exists());
+
+            let cfg_on_ix: toml::Value =
+                toml::from_str(&fs::read_to_string(&config_path).unwrap()).unwrap();
+            assert_eq!(cfg_on_ix["model_provider"].as_str(), Some("OpenAI"));
+            assert_eq!(cfg_on_ix["cli_auth_credentials_store"].as_str(), Some("file"));
+            assert!(cfg_on_ix.get("forced_login_method").is_none());
+            assert!(cfg_on_ix.get("forced_chatgpt_workspace_id").is_none());
+            assert!(cfg_on_ix.get("chatgpt_base_url").is_none());
+            assert!(cfg_on_ix.get("service_tier").is_none());
+
+            // 2. 在 IX 下重复应用配置、换线路、改 Key：绝不覆盖已暂存的官方登录与官方 config 键
+            ix_provider.settings_config["auth"]["OPENAI_API_KEY"] = json!("sk-ix-route-2");
+            ix_provider.settings_config["apiKey"] = json!("sk-ix-route-2");
+            ix_provider.settings_config["config"] = json!(
+                "model_provider = \"custom\"\n[model_providers.custom]\nname = \"custom\"\nbase_url = \"https://yy.gogoais.com/v1\"\nwire_api = \"responses\"\n"
+            );
+            state.db.save_provider(&AppType::Codex, &ix_provider).unwrap();
+            ProviderService::switch(state, AppType::Codex, &ix_provider.id).unwrap();
+            ProviderService::sync_current_codex_provider_for_external_restart(state).unwrap();
+            let auth_on_ix2: Value = read_json_file(&auth_path).unwrap();
+            assert_eq!(auth_on_ix2["auth_mode"], "apikey");
+            assert_eq!(auth_on_ix2["OPENAI_API_KEY"], "sk-ix-route-2");
+            assert!(auth_on_ix2.get("tokens").is_none());
+
+            // 3. IX -> Official: 100% 无损还原 auth.json、Keyring、config.toml 官方字段，彻底清除 IX 表与 Key
+            fs::write(&models_cache_path, r#"{"models":[{"slug":"gpt-6.2-sol"}]}"#).unwrap();
+            ProviderService::switch(state, AppType::Codex, &official_provider.id).unwrap();
+            let auth_restored: Value = read_json_file(&auth_path).unwrap();
+            assert_eq!(auth_restored, official_auth);
+            assert_eq!(keyring.mock.get(&codex_dir), Some(keyring_official_auth.clone()));
+            assert!(!models_cache_path.exists());
+
+            let cfg_restored_text = fs::read_to_string(&config_path).unwrap();
+            let cfg_restored: toml::Value = toml::from_str(&cfg_restored_text).unwrap();
+            assert_eq!(
+                cfg_restored["cli_auth_credentials_store"].as_str(),
+                Some("keyring")
+            );
+            assert_eq!(cfg_restored["forced_login_method"].as_str(), Some("chatgpt"));
+            assert_eq!(
+                cfg_restored["forced_chatgpt_workspace_id"].as_str(),
+                Some("ws-corp-1")
+            );
+            assert_eq!(
+                cfg_restored["chatgpt_base_url"].as_str(),
+                Some("https://chatgpt.com/backend-api/")
+            );
+            assert_eq!(cfg_restored["service_tier"].as_str(), Some("fast"));
+            assert!(
+                cfg_restored
+                    .get("model_providers")
+                    .and_then(|p| p.get("OpenAI"))
+                    .is_none(),
+                "IX [model_providers.OpenAI] must be removed on switch back: {cfg_restored_text}"
+            );
+            assert!(!cfg_restored_text.contains("sk-ix-route-2"));
+            assert!(!cfg_restored_text.contains("yy.gogoais.com"));
+
+            // 4. 二次往返：再次 Official -> IX -> Official 仍 100% 无损
+            ProviderService::switch(state, AppType::Codex, &ix_provider.id).unwrap();
+            assert_eq!(keyring.mock.get(&codex_dir), None);
+            assert_eq!(
+                read_json_file::<Value>(&auth_path).unwrap()["auth_mode"],
+                "apikey"
+            );
+
+            ProviderService::switch(state, AppType::Codex, &official_provider.id).unwrap();
+            assert_eq!(read_json_file::<Value>(&auth_path).unwrap(), official_auth);
+            assert_eq!(keyring.mock.get(&codex_dir), Some(keyring_official_auth));
+            let cfg_final: toml::Value =
+                toml::from_str(&fs::read_to_string(&config_path).unwrap()).unwrap();
+            assert_eq!(
+                cfg_final["cli_auth_credentials_store"].as_str(),
+                Some("keyring")
+            );
+            assert_eq!(cfg_final["forced_login_method"].as_str(), Some("chatgpt"));
+        });
+    }
+
+    #[test]
+    #[serial]
+    fn legacy_mixed_auth_json_is_purified_and_restored_cleanly_on_official_return() {
+        with_test_home(|state, home| {
+            crate::settings::reload_settings().unwrap();
+            let keyring = crate::services::codex_keyring::test_support::MockKeyringGuard::install();
+            keyring.mock.set_fail_read(Some("Keychain access denied"));
+            let codex_dir = home.join(".codex");
+            let auth_path = codex_dir.join("auth.json");
+            fs::create_dir_all(&codex_dir).unwrap();
+
+            // 模拟 v4.0.65 升级前的混写 auth.json（同时含官方 tokens 和旧 IX API Key）
+            let mixed = json!({
+                "auth_mode": "chatgpt",
+                "OPENAI_API_KEY": "sk-legacy-ix-mixed",
+                "last_refresh": "2026-12-28T00:00:00Z",
+                "tokens": {
+                    "id_token": crate::codex_config::test_codex_id_token("user-mixed"),
+                    "access_token": "mixed-access",
+                    "refresh_token": "mixed-refresh",
+                    "account_id": "acct-mixed"
+                }
+            });
+            write_json_file(&auth_path, &mixed).unwrap();
+
+            let mut official_provider = Provider::with_id(
+                "codex-official".to_string(),
+                "OpenAI Official".to_string(),
+                json!({ "auth": {}, "config": "" }),
+                None,
+            );
+            official_provider.category = Some("official".to_string());
+            state
+                .db
+                .save_provider(&AppType::Codex, &official_provider)
+                .unwrap();
+
+            let mut ix_provider = codex_provider_with_usage(
+                "ix-purify",
+                "https://code.gogoais.com/v1",
+                "sk-ix-fresh",
+                None,
+                None,
+                None,
+            );
+            ix_provider.settings_config["__ccSwitchProviderType"] = json!("ix_gogoai");
+            state.db.save_provider(&AppType::Codex, &ix_provider).unwrap();
+
+            // Keyring 访问失败时不阻断切换，auth.json 仍被净化为纯 apikey
+            ProviderService::switch(state, AppType::Codex, &ix_provider.id).unwrap();
+            let auth_ix: Value = read_json_file(&auth_path).unwrap();
+            assert_eq!(auth_ix["auth_mode"], "apikey");
+            assert_eq!(auth_ix["OPENAI_API_KEY"], "sk-ix-fresh");
+            assert!(auth_ix.get("tokens").is_none());
+
+            // 切回官方后，还原出来的官方 auth.json 不再带有旧 IX API Key 残留
+            ProviderService::switch(state, AppType::Codex, &official_provider.id).unwrap();
+            let auth_restored: Value = read_json_file(&auth_path).unwrap();
+            assert_eq!(auth_restored["auth_mode"], "chatgpt");
+            assert!(auth_restored["OPENAI_API_KEY"].is_null());
+            assert_eq!(auth_restored["tokens"]["refresh_token"], "mixed-refresh");
         });
     }
 
@@ -8912,16 +9163,34 @@ impl ProviderService {
         )?;
 
         let mut result = SwitchResult::default();
-        // 保留登录关闭时切到第三方要删掉 auth.json。删不掉（只读目录、被占用）不让切换
+        // 保留登录关闭时切到第三方要删掉 auth.json；IX 供应商会写入纯 apikey 的 auth.json
+        // 而不带官方 OAuth 凭据。删不掉（只读目录、被占用）或 IX 仍残留官方 OAuth 时不让切换
         // 失败：配置和指针都已提交，但要让用户看到官方登录还在盘上。
+        let auth_path = crate::codex_config::get_codex_auth_path();
         if !codex_direct::is_official(provider)
             && !crate::settings::preserve_codex_official_auth_on_switch()
-            && crate::codex_config::get_codex_auth_path().exists()
+            && auth_path.exists()
         {
-            log::warn!("Codex auth.json still present after a preservation-off third-party switch");
-            result
-                .warnings
-                .push("codex_auth_cleanup_failed".to_string());
+            let is_ix = provider.settings_config["__ccSwitchProviderType"] == "ix_gogoai";
+            let still_has_official = if is_ix {
+                crate::config::read_json_file::<serde_json::Value>(&auth_path)
+                    .ok()
+                    .is_none_or(|val| {
+                        crate::codex_config::codex_auth_has_credential_login_material(&val)
+                            || crate::codex_config::codex_auth_resolved_mode_label(&val)
+                                == Some("chatgpt")
+                    })
+            } else {
+                true
+            };
+            if still_has_official {
+                log::warn!(
+                    "Codex auth.json still present after a preservation-off third-party switch"
+                );
+                result
+                    .warnings
+                    .push("codex_auth_cleanup_failed".to_string());
+            }
         }
         Ok(result)
     }

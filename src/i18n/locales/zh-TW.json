@@ -5320,7 +5320,15 @@
     "installNow": "安裝並重新啟動",
     "installFailed": "安裝更新失敗",
     "downloadingInline": "正在背景下載新版本…",
-    "downloadedInline": "已下載完畢"
+    "downloadedInline": "已下載完畢",
+    "checkOnStartup": "啟動時自動檢查更新",
+    "checkOnStartupHelp": "應用程式啟動後於背景靜默檢查新版本，發現更新時主動提示；關閉後僅在手動點擊「檢查更新」時查詢。",
+    "availableTitle": "發現新版本 v{{version}}",
+    "updateNow": "立即更新",
+    "openReleasePage": "發佈頁 / 備用下載",
+    "remindLater": "稍後提醒",
+    "skipVersion": "跳過此版本",
+    "downloadingPercent": "正在下載更新… {{percent}}%"
   },
   "unreadableEntry": {
     "title": "「{{name}}」的資料無法讀取",

@@ -1601,6 +1601,8 @@ pub fn run() {
             commands::get_codex_oauth_quota,
             commands::get_codex_oauth_models,
             commands::codex_gogoais_login,
+            commands::get_codex_residual_diagnostics,
+            commands::purify_codex_official_residual,
             commands::get_xai_oauth_models,
             commands::get_xai_oauth_quota,
             commands::get_coding_plan_quota,

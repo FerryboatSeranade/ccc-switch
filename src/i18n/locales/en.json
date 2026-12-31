@@ -5317,7 +5317,15 @@
     "installNow": "Install and restart",
     "installFailed": "Update installation failed",
     "downloadingInline": "Downloading the new version in the background…",
-    "downloadedInline": "Downloaded"
+    "downloadedInline": "Downloaded",
+    "checkOnStartup": "Check for updates on startup",
+    "checkOnStartupHelp": "Silently checks for new versions shortly after launch and prompts you when an update is available.",
+    "availableTitle": "New version v{{version}} available",
+    "updateNow": "Update now",
+    "openReleasePage": "Release page / Download",
+    "remindLater": "Remind later",
+    "skipVersion": "Skip this version",
+    "downloadingPercent": "Downloading update… {{percent}}%"
   },
   "unreadableEntry": {
     "title": "“{{name}}” can't be read",

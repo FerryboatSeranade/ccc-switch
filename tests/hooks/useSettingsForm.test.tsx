@@ -75,7 +75,8 @@ describe("useSettingsForm Hook", () => {
     expect(settings.minimizeToTrayOnClose).toBe(true);
     expect(settings.enableClaudePluginIntegration).toBe(true);
     expect(settings.launchOnStartup).toBe(true);
-    expect(settings.preserveCodexOfficialAuthOnSwitch).toBe(true);
+    expect(settings.checkAppUpdatesOnStartup).toBe(true);
+    expect(settings.preserveCodexOfficialAuthOnSwitch).toBe(false);
     expect(settings.unifyCodexSessionHistory).toBe(true);
     expect(settings.visibleApps).toEqual({
       claude: false,

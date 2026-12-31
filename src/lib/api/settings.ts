@@ -37,6 +37,29 @@ export interface CodexUnifyHistoryMigrationResult {
   skippedReason?: string;
 }
 
+export interface CodexResidualDiagnostics {
+  preserveOfficialAuthEnabled: boolean;
+  authJsonHasOfficialOauth: boolean;
+  authJsonMixedWithApiKey: boolean;
+  authMode?: string | null;
+  keyringStatus: "found" | "missing" | "unavailable";
+  configOfficialResidualKeys: string[];
+  activeProfileConflicts: string[];
+  daemonRunning: boolean;
+  coexistingLegacyCodexAppRunning: boolean;
+  hasStashedOfficialLogin: boolean;
+  currentProviderIsOfficial: boolean;
+  isProxyMode: boolean;
+}
+
+export interface CodexPurifyResult {
+  purified: boolean;
+  stashedOfficialLogin: boolean;
+  daemonStopped: boolean;
+  modelsCacheCleared: boolean;
+  warning?: string | null;
+}
+
 export interface WebDavSyncResult {
   status: string;
 }
@@ -138,6 +161,16 @@ export const settingsApi = {
   /** 手动把既有官方 Codex 会话历史迁入统一 custom 桶 */
   async migrateCodexUnifiedHistory(): Promise<CodexUnifyHistoryMigrationResult> {
     return await invoke("migrate_codex_unified_history");
+  },
+
+  /** 体检当前 Codex 环境是否存在官方 ChatGPT 账号残留状态 */
+  async getCodexResidualDiagnostics(): Promise<CodexResidualDiagnostics> {
+    return await invoke("get_codex_residual_diagnostics");
+  },
+
+  /** 一键净化 Codex 官方账号残留（安全暂存以便回切官方，绝不删除历史对话） */
+  async purifyCodexOfficialResidual(): Promise<CodexPurifyResult> {
+    return await invoke("purify_codex_official_residual");
   },
 
   async restart(): Promise<boolean> {

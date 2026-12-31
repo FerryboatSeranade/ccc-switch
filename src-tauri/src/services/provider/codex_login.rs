@@ -41,6 +41,15 @@ pub(crate) struct LoginStash {
     pub last: Option<String>,
     #[serde(default)]
     pub version: u32,
+    /// 从系统钥匙串 / Windows 凭据管理器中暂存出的官方 `"Codex Auth"` 凭据；
+    /// 切回官方卡时原样写回，绝不被空的 Keyring 或中转 API Key 覆盖。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keyring_auth: Option<Value>,
+    /// 切往第三方/IX 时从 `config.toml` 暂存并剥离的官方顶层键（TOML 字面量），
+    /// 如 `cli_auth_credentials_store`、`forced_login_method`、`forced_chatgpt_workspace_id`、
+    /// `chatgpt_base_url`、`preferred_auth_method`、`service_tier`；切回官方卡时原样还原。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub official_config_keys: BTreeMap<String, String>,
     /// 暂存文件已经存在。为 `false` 时内容是刚从官方行里的快照初始化出来的，要写一次。
     #[serde(skip)]
     pub initialized: bool,
@@ -116,13 +125,16 @@ impl LoginStash {
             logins,
             last,
             version: STASH_VERSION,
+            keyring_auth: self.keyring_auth,
+            official_config_keys: self.official_config_keys,
             initialized: false,
         }
     }
 
     fn put(&mut self, auth: &Value) {
-        let id = identity(auth);
-        self.logins.insert(id.clone(), auth.clone());
+        let cleaned = sanitize_stashed_oauth(auth);
+        let id = identity(&cleaned);
+        self.logins.insert(id.clone(), cleaned);
         self.last = Some(id);
     }
 
@@ -133,6 +145,67 @@ impl LoginStash {
         }
         Some(auth)
     }
+
+    /// 仅当 `auth` 包含有效官方 OAuth 凭据材料时才更新 `keyring_auth`；
+    /// 绝不用纯第三方 API Key 或空值覆盖已暂存的官方凭据。返回是否产生变更。
+    pub fn stash_keyring_if_official(&mut self, auth: &Value) -> bool {
+        if !codex_auth_has_credential_login_material(auth) {
+            return false;
+        }
+        let cleaned = sanitize_stashed_oauth(auth);
+        if self.keyring_auth.as_ref() == Some(&cleaned) {
+            return false;
+        }
+        self.keyring_auth = Some(cleaned);
+        true
+    }
+
+    /// 暂存一个官方 `config.toml` 顶层键的原始 TOML 字面量；不覆盖已暂存的旧值
+    /// （除非调用方确认是新一次从官方切走）。返回是否产生变更。
+    pub fn stash_official_config_key(&mut self, key: &str, toml_literal: String) -> bool {
+        if self.official_config_keys.contains_key(key) {
+            return false;
+        }
+        self.official_config_keys
+            .insert(key.to_string(), toml_literal);
+        true
+    }
+
+    /// 暂存里是否存在可还原的官方登录凭据（文件登录或钥匙串登录）。
+    pub fn has_official_login(&self) -> bool {
+        self.logins
+            .values()
+            .any(codex_auth_has_credential_login_material)
+            || self
+                .keyring_auth
+                .as_ref()
+                .is_some_and(codex_auth_has_credential_login_material)
+    }
+}
+
+/// 剥离旧版 v4.0.65 混写进官方 OAuth `auth.json` 的第三方 `OPENAI_API_KEY`，
+/// 确保暂存与还原后的官方登录保持纯净的 `{ "auth_mode": "chatgpt", "OPENAI_API_KEY": null, "tokens": ... }`。
+fn sanitize_stashed_oauth(auth: &Value) -> Value {
+    if !codex_auth_has_credential_login_material(auth) {
+        return auth.clone();
+    }
+    let Some(obj) = auth.as_object() else {
+        return auth.clone();
+    };
+    let is_chatgpt_mode = obj
+        .get("auth_mode")
+        .and_then(Value::as_str)
+        .is_none_or(|mode| mode == "chatgpt" || mode == "chatgptAuthTokens");
+    let has_mixed_api_key = obj
+        .get("OPENAI_API_KEY")
+        .and_then(Value::as_str)
+        .is_some_and(|key| !key.trim().is_empty());
+    if is_chatgpt_mode && has_mixed_api_key {
+        let mut cleaned = obj.clone();
+        cleaned.insert("OPENAI_API_KEY".to_string(), Value::Null);
+        return Value::Object(cleaned);
+    }
+    auth.clone()
 }
 
 /// 登录的身份：id_token 里的用户加 ChatGPT workspace，缺一个就用另一个；API Key 登录共用
@@ -222,6 +295,9 @@ pub(crate) struct AuthInput<'a> {
     /// 切走的是没绑托管账号的官方卡（它的行 `auth`）：live 里没有登录，说明用户在
     /// Codex 里登出了，暂存里对应的登录也作废，免得切回来又登上。
     pub leaving_official: Option<&'a Value>,
+    /// 当前是否正从第三方 / IX 供应商离开（如 IX 重复点应用配置、换线路、换 Key）：
+    /// 若 live 仅剩纯 API Key 且无官方 OAuth 凭据，绝不将其写入 stash，防止覆盖已暂存的官方登录。
+    pub leaving_third_party: bool,
     pub target: AuthTarget<'a>,
     pub stash: LoginStash,
     /// 现在的 Unix 时间（秒），判断暂存的登录过没过期。
@@ -271,7 +347,14 @@ pub(crate) fn plan(input: AuthInput<'_>) -> AuthPlan {
     let auth = match input.target {
         AuthTarget::ThirdParty { preserve } => {
             if let Some(live) = native.filter(|_| !preserve) {
-                stash.put(live);
+                let is_oauth = codex_auth_has_credential_login_material(live);
+                // 已处于第三方/IX 态时重复应用配置、换线路或改 Key：纯 API Key 绝不能覆盖
+                // 已暂存的官方 OAuth 登录（即使该 Key 已被改掉不再位于 third_party_keys）。
+                let skip_stale_api_key =
+                    !is_oauth && (input.leaving_third_party || stash.has_official_login());
+                if !skip_stale_api_key {
+                    stash.put(live);
+                }
             }
             // 保留登录关闭时第三方路由旁边不留任何 auth.json（写 `{}` 不等于登出）。
             (managed || residue || (!preserve && input.live.is_some())).then_some(None)
@@ -393,6 +476,7 @@ mod tests {
             live_is_managed: false,
             third_party_keys: &[],
             leaving_official: None,
+            leaving_third_party: false,
             target,
             stash,
             now: NOW,

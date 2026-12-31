@@ -5323,7 +5323,15 @@
     "installNow": "설치 후 다시 시작",
     "installFailed": "업데이트 설치에 실패했습니다",
     "downloadingInline": "새 버전을 백그라운드에서 다운로드하는 중…",
-    "downloadedInline": "다운로드 완료"
+    "downloadedInline": "다운로드 완료",
+    "checkOnStartup": "시작 시 자동으로 업데이트 확인",
+    "checkOnStartupHelp": "앱 시작 후 백그라운드에서 새 버전을 조용히 확인하고 업데이트가 있으면 알림을 표시합니다.",
+    "availableTitle": "새 버전 v{{version}} 사용 가능",
+    "updateNow": "지금 업데이트",
+    "openReleasePage": "릴리스 페이지 / 다운로드",
+    "remindLater": "나중에 알림",
+    "skipVersion": "이 버전 건너뛰기",
+    "downloadingPercent": "업데이트 다운로드 중… {{percent}}%"
   },
   "unreadableEntry": {
     "title": "“{{name}}”의 데이터를 읽을 수 없습니다",

@@ -5321,7 +5321,15 @@
     "installNow": "Installieren und neu starten",
     "installFailed": "Update-Installation fehlgeschlagen",
     "downloadingInline": "Neue Version wird im Hintergrund heruntergeladen…",
-    "downloadedInline": "Heruntergeladen"
+    "downloadedInline": "Heruntergeladen",
+    "checkOnStartup": "Beim Start nach Updates suchen",
+    "checkOnStartupHelp": "Prüft kurz nach dem Start im Hintergrund still auf neue Versionen und benachrichtigt Sie, wenn ein Update verfügbar ist.",
+    "availableTitle": "Neue Version v{{version}} verfügbar",
+    "updateNow": "Jetzt aktualisieren",
+    "openReleasePage": "Release-Seite / Download",
+    "remindLater": "Später erinnern",
+    "skipVersion": "Version überspringen",
+    "downloadingPercent": "Update wird heruntergeladen… {{percent}}%"
   },
   "unreadableEntry": {
     "title": "„{{name}}“ kann nicht gelesen werden",

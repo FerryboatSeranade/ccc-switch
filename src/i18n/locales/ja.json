@@ -5320,7 +5320,15 @@
     "installNow": "インストールして再起動",
     "installFailed": "アップデートのインストールに失敗しました",
     "downloadingInline": "新しいバージョンをバックグラウンドでダウンロード中…",
-    "downloadedInline": "ダウンロード完了"
+    "downloadedInline": "ダウンロード完了",
+    "checkOnStartup": "起動時に自動でアップデートを確認",
+    "checkOnStartupHelp": "起動後にバックグラウンドで新バージョンを静かに確認し、利用可能な場合に通知します。",
+    "availableTitle": "新バージョン v{{version}} が利用可能",
+    "updateNow": "今すぐ更新",
+    "openReleasePage": "リリースページ / ダウンロード",
+    "remindLater": "後で通知",
+    "skipVersion": "このバージョンをスキップ",
+    "downloadingPercent": "アップデートをダウンロード中… {{percent}}%"
   },
   "unreadableEntry": {
     "title": "「{{name}}」のデータを読み取れません",

@@ -727,7 +727,14 @@ export function SwitchModePanel({
           searchSlot={hasTabs ? searchSlot : undefined}
         />
         </IxConnectionSlot.Provider>
-        {app === "codex" && <CodexIxControls slot={ixSlot} currentId={directId ?? currentProviderId} providers={providers} />}
+        {app === "codex" && (
+          <CodexIxControls
+            slot={ixSlot}
+            currentId={directId ?? currentProviderId}
+            providers={providers}
+            isProxyMode={active !== "direct"}
+          />
+        )}
       </div>
 
       <ModeDialog

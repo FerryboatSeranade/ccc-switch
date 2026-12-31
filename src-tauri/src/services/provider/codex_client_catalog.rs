@@ -676,6 +676,144 @@ fn after_codex_executable(command: &str) -> Option<&str> {
     None
 }
 
+/// 正在运行的 `codex app-server --managed-daemon` 是否存活。
+pub(crate) fn is_daemon_running() -> bool {
+    probe(&env()).daemon.is_some()
+}
+
+fn run_stop(timeout: Duration) -> Result<Output, String> {
+    let codex_dir = get_codex_config_dir();
+    let extra_env = [("CODEX_HOME", codex_dir.to_string_lossy().into_owned())];
+    crate::commands::run_detected_tool_command_with_timeout(
+        "codex",
+        &["app-server", "daemon", "stop"],
+        Some(timeout),
+        &extra_env,
+        &codex_dir,
+    )
+}
+
+/// 停止常驻的 `codex app-server --managed-daemon`（重启 ChatGPT / Codex / VS Code 或
+/// 一键净化官方残留前调用），确保新启动的客户端不会连回携带旧 auth / 旧模型目录的守护进程。
+/// 守护进程未运行时返回 `Ok(false)`；已停止返回 `Ok(true)`。
+pub(crate) fn stop_daemon() -> Result<bool, String> {
+    let env = env();
+    if probe(&env).daemon.is_none() {
+        return Ok(false);
+    }
+
+    if let Err(err) = run_stop(Duration::from_secs(15)) {
+        log::warn!("执行 codex app-server daemon stop 失败，将按 daemon.pid 校验后尝试终止: {err}");
+    }
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(4);
+    while std::time::Instant::now() < deadline {
+        if probe(&env).daemon.is_none() {
+            return Ok(true);
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+
+    terminate_verified_daemon_pid(&env)?;
+    Ok(true)
+}
+
+#[cfg(unix)]
+fn terminate_verified_daemon_pid(env: &Env) -> Result<(), String> {
+    let Some(pid) = daemon_pid() else {
+        return Ok(());
+    };
+    let Some(table) = (env.process_table)() else {
+        return Ok(());
+    };
+    let still_daemon = table.lines().any(|line| {
+        split_row(line).is_some_and(|(row_pid, _, command)| {
+            row_pid == pid && app_server_role(command) == Some(Role::Daemon)
+        })
+    });
+    if !still_daemon {
+        return Ok(());
+    }
+    let result = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+    if result != 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH) {
+        return Err(format!(
+            "终止 Codex 守护进程 PID {pid} 失败: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while std::time::Instant::now() < deadline {
+        if probe(env).daemon.is_none() {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn terminate_verified_daemon_pid(env: &Env) -> Result<(), String> {
+    if crate::commands::tool_runs_in_wsl("codex") {
+        if let Some(pid) = daemon_pid() {
+            let pid_str = pid.to_string();
+            let _ = crate::commands::run_in_tool_wsl_distro(
+                "codex",
+                &["kill", "-TERM", &pid_str],
+                WSL_PS_TIMEOUT,
+            );
+        }
+        return Ok(());
+    }
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, STILL_ACTIVE};
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, GetProcessTimes, OpenProcess, TerminateProcess,
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+    };
+    let Some((pid, recorded)) = daemon_record() else {
+        return Ok(());
+    };
+    // SAFETY: Verify both STILL_ACTIVE and exact creation FILETIME before terminating
+    // so a recycled PID is never touched.
+    let handle = unsafe {
+        OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE,
+            0,
+            pid,
+        )
+    };
+    if handle.is_null() {
+        return Ok(());
+    }
+    let zero = || FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let (mut created, mut exited, mut kernel, mut user) = (zero(), zero(), zero(), zero());
+    let mut exit_code = 0u32;
+    let matches = unsafe {
+        GetExitCodeProcess(handle, &mut exit_code) != 0
+            && GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user) != 0
+            && exit_code == STILL_ACTIVE as u32
+            && ((u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
+                == recorded
+    };
+    if matches {
+        unsafe {
+            TerminateProcess(handle, 1);
+        }
+    }
+    unsafe {
+        CloseHandle(handle);
+    }
+    let _ = env;
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn terminate_verified_daemon_pid(_env: &Env) -> Result<(), String> {
+    Ok(())
+}
+
 /// 用户确认之后重启托管守护进程：Codex 自己的 `codex app-server daemon restart`，先等守护进程
 /// 里在跑的任务收尾（最多一个宽限期），再起新的。守护进程没在跑就什么都不做。
 pub(crate) fn restart_daemon() -> Result<RestartOutcome, String> {

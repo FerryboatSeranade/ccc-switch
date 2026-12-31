@@ -5322,7 +5322,15 @@
     "installNow": "Установить и перезапустить",
     "installFailed": "Не удалось установить обновление",
     "downloadingInline": "Новая версия загружается в фоне…",
-    "downloadedInline": "Загружено"
+    "downloadedInline": "Загружено",
+    "checkOnStartup": "Проверять обновления при запуске",
+    "checkOnStartupHelp": "Тихо проверяет наличие новых версий в фоне после запуска и уведомляет, если доступно обновление.",
+    "availableTitle": "Доступна новая версия v{{version}}",
+    "updateNow": "Обновить сейчас",
+    "openReleasePage": "Страница релиза / Скачать",
+    "remindLater": "Напомнить позже",
+    "skipVersion": "Пропустить версию",
+    "downloadingPercent": "Загрузка обновления… {{percent}}%"
   },
   "unreadableEntry": {
     "title": "Не удаётся прочитать «{{name}}»",

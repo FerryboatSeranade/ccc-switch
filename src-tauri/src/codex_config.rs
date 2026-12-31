@@ -4528,6 +4528,91 @@ pub fn codex_auth_has_usable_oauth_tokens(auth: &Value) -> bool {
     .any(|token| !token.trim().is_empty())
 }
 
+/// Pure cache file `~/.codex/models_cache.json` written by Codex CLI / Desktop.
+/// Safe to remove whenever auth_mode changes so stale official model lists do not linger.
+pub(crate) fn get_codex_models_cache_path() -> PathBuf {
+    get_codex_config_dir().join("models_cache.json")
+}
+
+/// Resolved auth mode label matching Codex's `AuthDotJson::resolved_mode`.
+pub(crate) fn codex_auth_resolved_mode_label(auth: &Value) -> Option<&'static str> {
+    let obj = auth.as_object()?;
+    Some(match codex_auth_resolved_mode(obj) {
+        CodexResolvedAuthMode::ApiKey => "apikey",
+        CodexResolvedAuthMode::Chatgpt => "chatgpt",
+        CodexResolvedAuthMode::ChatgptAuthTokens => "chatgptAuthTokens",
+        CodexResolvedAuthMode::Headers => "headers",
+        CodexResolvedAuthMode::AgentIdentity => "agentIdentity",
+        CodexResolvedAuthMode::PersonalAccessToken => "personalAccessToken",
+        CodexResolvedAuthMode::BedrockApiKey => "bedrockApiKey",
+        CodexResolvedAuthMode::BedrockAccessKeys => "bedrockAccessKeys",
+        CodexResolvedAuthMode::Unrecognized => "unrecognized",
+    })
+}
+
+/// Inspect `config.toml` for residual official-account keys that interfere with
+/// third-party / IX routing (plus `cli_auth_credentials_store` when set to anything
+/// other than `"file"`).
+pub(crate) fn codex_config_official_residual_keys(config_text: &str) -> Vec<String> {
+    let Ok(doc) = config_text.parse::<DocumentMut>() else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for key in crate::live::floor::CODEX_OFFICIAL_CONFIG_KEYS {
+        if doc.get(key).is_some() {
+            found.push((*key).to_string());
+        }
+    }
+    if let Some(store) = doc
+        .get(crate::live::floor::CODEX_CLI_AUTH_STORE_KEY)
+        .and_then(|item| item.as_str())
+    {
+        if store != "file" {
+            found.push(format!(
+                "{}={store}",
+                crate::live::floor::CODEX_CLI_AUTH_STORE_KEY
+            ));
+        }
+    }
+    found
+}
+
+/// Inspect `[profiles.<active>]` for keys that override top-level routing/model settings.
+pub(crate) fn codex_config_active_profile_conflicts(config_text: &str) -> Vec<String> {
+    let Ok(doc) = config_text.parse::<DocumentMut>() else {
+        return Vec::new();
+    };
+    let Some(name) = doc.get("profile").and_then(|item| item.as_str()) else {
+        return Vec::new();
+    };
+    let Some(profile) = doc
+        .get("profiles")
+        .and_then(|profiles| profiles.get(name))
+        .and_then(|item| item.as_table_like())
+    else {
+        return Vec::new();
+    };
+    let mut conflicts = Vec::new();
+    for key in [
+        "model_provider",
+        "openai_base_url",
+        "experimental_bearer_token",
+        "model",
+        "review_model",
+        "model_reasoning_effort",
+        "model_catalog_json",
+        "forced_login_method",
+        "forced_chatgpt_workspace_id",
+        "chatgpt_base_url",
+        "service_tier",
+    ] {
+        if profile.get(key).is_some() {
+            conflicts.push(format!("profiles.{name}.{key}"));
+        }
+    }
+    conflicts
+}
+
 pub(crate) fn codex_auth_with_provider_key(
     auth: &Value,
     existing: Option<&Value>,

@@ -29,8 +29,12 @@ import { SettingsRow } from "./SettingsLayout";
 
 interface AboutSectionProps {
   isPortable: boolean;
+  checkAppUpdatesOnStartup?: boolean;
   autoUpdateEnabled?: boolean;
-  onAutoSave?: (updates: { autoUpdateEnabled: boolean }) => Promise<boolean>;
+  onAutoSave?: (updates: {
+    autoUpdateEnabled?: boolean;
+    checkAppUpdatesOnStartup?: boolean;
+  }) => Promise<boolean>;
 }
 
 // 应用自身版本（getVersion，本地毫秒级、无网络）也缓存一份，纯为重挂时免去 loading 闪烁。
@@ -53,6 +57,7 @@ function readStarPromptDismissed(): boolean {
  */
 export function AboutSection({
   isPortable,
+  checkAppUpdatesOnStartup = true,
   autoUpdateEnabled = false,
   onAutoSave,
 }: AboutSectionProps) {
@@ -84,7 +89,19 @@ export function AboutSection({
     readyUpdate,
     refreshAutoUpdate,
     startAutoDownload,
+    setCheckAppUpdatesOnStartup,
   } = useUpdate();
+
+  const handleCheckOnStartupChange = useCallback(
+    async (enabled: boolean) => {
+      if (!onAutoSave) return;
+      const saved = await onAutoSave({ checkAppUpdatesOnStartup: enabled });
+      if (saved) {
+        setCheckAppUpdatesOnStartup(enabled);
+      }
+    },
+    [onAutoSave, setCheckAppUpdatesOnStartup],
+  );
 
   const handleAutoUpdateChange = useCallback(
     async (enabled: boolean) => {
@@ -327,27 +344,46 @@ export function AboutSection({
       )}
 
       {onAutoSave && (
-        // 关于页的其它行是 px-5，这里用 SettingsRow 对齐（SettingsSwitchRow 固定 px-4）
-        <SettingsRow
-          className="px-5 py-4"
-          label={t("autoUpdate.toggle")}
-          help={{
-            title: t("autoUpdate.toggle"),
-            body: t("autoUpdate.toggleHelp"),
-          }}
-          // 灰掉的开关要写明为什么用不了
-          description={
-            autoUpdateSupported ? undefined : t("autoUpdate.unsupported")
-          }
-          control={
-            <Switch
-              checked={autoUpdateEnabled && autoUpdateSupported}
-              disabled={!autoUpdateSupported}
-              onCheckedChange={(value) => void handleAutoUpdateChange(value)}
-              aria-label={t("autoUpdate.toggle")}
-            />
-          }
-        />
+        <>
+          <SettingsRow
+            className="px-5 py-4"
+            label={t("autoUpdate.checkOnStartup")}
+            help={{
+              title: t("autoUpdate.checkOnStartup"),
+              body: t("autoUpdate.checkOnStartupHelp"),
+            }}
+            control={
+              <Switch
+                checked={checkAppUpdatesOnStartup}
+                onCheckedChange={(value) =>
+                  void handleCheckOnStartupChange(value)
+                }
+                aria-label={t("autoUpdate.checkOnStartup")}
+              />
+            }
+          />
+          {/* 关于页的其它行是 px-5，这里用 SettingsRow 对齐（SettingsSwitchRow 固定 px-4） */}
+          <SettingsRow
+            className="px-5 py-4"
+            label={t("autoUpdate.toggle")}
+            help={{
+              title: t("autoUpdate.toggle"),
+              body: t("autoUpdate.toggleHelp"),
+            }}
+            // 灰掉的开关要写明为什么用不了
+            description={
+              autoUpdateSupported ? undefined : t("autoUpdate.unsupported")
+            }
+            control={
+              <Switch
+                checked={autoUpdateEnabled && autoUpdateSupported}
+                disabled={!autoUpdateSupported}
+                onCheckedChange={(value) => void handleAutoUpdateChange(value)}
+                aria-label={t("autoUpdate.toggle")}
+              />
+            }
+          />
+        </>
       )}
 
       <div className="flex flex-wrap items-center gap-2 px-5 py-4">

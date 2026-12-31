@@ -617,6 +617,11 @@ pub struct CodexConfigPatch {
     pub catalog: bool,
     /// 旧版按别的 id 写进去的表，能证明是 CC Switch 写的就删掉（里面可能有真实 Key）。
     pub retired: Vec<KnownTable>,
+    /// 本次写入要额外剥离的顶层键（如切往第三方/IX 且不保留官方登录时暂存的官方键，
+    /// 或切回官方卡时清掉临时写入的 `cli_auth_credentials_store = "file"`）。
+    pub remove_top: Vec<String>,
+    /// 切回官方卡时从 `codex-login-stash.json` 还原的顶层官方键（在剥离与路由写入之后原位写回）。
+    pub restore_top: Vec<(String, TomlValue)>,
 }
 
 impl TomlDocPatch for CodexConfigPatch {
@@ -798,12 +803,24 @@ impl CodexConfigPatch {
             }
         }
 
+        // 3.5 显式要求移除的顶层键（如官方残留策略键或临时写入的 cli_auth_credentials_store）。
+        for key in &self.remove_top {
+            if target_top.contains(&key.as_str()) || route_keys.contains(&key.as_str()) {
+                continue;
+            }
+            root.remove(key);
+        }
+
         // 4. 选路和路由表。
         self.write_route(path, doc)?;
         let root = doc.as_table_mut();
 
         // 5. 目标值：已有就原位改，没有就追加。
         for (key, value) in self.top.iter().chain(&self.exclusive) {
+            put_value(root, key, value);
+        }
+        // 5.5 切回官方卡时还原之前暂存的官方顶层键。
+        for (key, value) in &self.restore_top {
             put_value(root, key, value);
         }
         for (segments, value) in &self.nested {
@@ -923,6 +940,24 @@ impl CodexConfigPatch {
                 table: Some(table),
             } => {
                 put_table(providers, id, table.clone(), container_inline);
+                // IX 使用 `[model_providers.OpenAI]` 时，若 live 里仍残留带旧真实 Key 的
+                // `[model_providers.custom]` 表，将其令牌置为休眠占位，避免旧 Key 残留。
+                if id != ROUTE_ID {
+                    if let Some(item) = providers.get_mut(ROUTE_ID) {
+                        if let Some(custom_table) = item.as_table_like_mut() {
+                            if custom_table
+                                .get("experimental_bearer_token")
+                                .and_then(Item::as_str)
+                                .is_some_and(|tok| tok != PROXY_TOKEN_PLACEHOLDER)
+                            {
+                                custom_table.insert(
+                                    "experimental_bearer_token",
+                                    toml_edit::value(PROXY_TOKEN_PLACEHOLDER),
+                                );
+                            }
+                        }
+                    }
+                }
             }
             RouteWrite::OfficialMirror {
                 supports_websockets,
@@ -1374,6 +1409,8 @@ mod tests {
             route,
             catalog: false,
             retired: Vec::new(),
+            remove_top: Vec::new(),
+            restore_top: Vec::new(),
         };
         let mut doc = live.parse::<DocumentMut>().unwrap();
         patch
@@ -1446,6 +1483,8 @@ command = "keep"
             route: RouteWrite::Default,
             catalog: true,
             retired: Vec::new(),
+            remove_top: Vec::new(),
+            restore_top: Vec::new(),
         };
         let mut doc = live.parse::<DocumentMut>().unwrap();
         patch.apply_to(config_path, &mut doc).expect("apply");

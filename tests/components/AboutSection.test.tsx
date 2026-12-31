@@ -17,6 +17,7 @@ const update = vi.hoisted(() => ({
   resetDismiss: vi.fn(),
   refreshAutoUpdate: vi.fn(async () => {}),
   startAutoDownload: vi.fn(async () => {}),
+  setCheckAppUpdatesOnStartup: vi.fn(),
 }));
 
 const api = vi.hoisted(() => ({

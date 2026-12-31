@@ -3,7 +3,6 @@ model = "gpt-6.2-sol"
 review_model = "gpt-6.2-sol"
 model_reasoning_effort = "low"
 web_search = "live"
-disable_response_storage = true
 network_access = "enabled"
 windows_wsl_setup_acknowledged = true
 

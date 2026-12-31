@@ -5321,7 +5321,15 @@
     "installNow": "Kur ve yeniden başlat",
     "installFailed": "Güncelleme kurulamadı",
     "downloadingInline": "Yeni sürüm arka planda indiriliyor…",
-    "downloadedInline": "İndirildi"
+    "downloadedInline": "İndirildi",
+    "checkOnStartup": "Başlangıçta güncellemeleri otomatik kontrol et",
+    "checkOnStartupHelp": "Uygulama açıldıktan kısa süre sonra arka planda sessizce yeni sürümleri kontrol eder ve güncelleme varsa bildirir.",
+    "availableTitle": "Yeni sürüm v{{version}} mevcut",
+    "updateNow": "Şimdi güncelle",
+    "openReleasePage": "Sürüm sayfası / İndir",
+    "remindLater": "Daha sonra hatırlat",
+    "skipVersion": "Bu sürümü atla",
+    "downloadingPercent": "Güncelleme indiriliyor… %{{percent}}"
   },
   "unreadableEntry": {
     "title": "“{{name}}” okunamıyor",

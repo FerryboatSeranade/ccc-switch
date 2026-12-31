@@ -6,6 +6,7 @@ pub mod cc_switch_interop;
 pub mod claude_account;
 pub(crate) mod code_assist_plan;
 pub mod codebuddy_account;
+pub(crate) mod codex_keyring;
 pub mod codex_oauth_models;
 pub mod codex_session_compression;
 pub mod coding_plan;

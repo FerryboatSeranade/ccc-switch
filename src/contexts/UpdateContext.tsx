@@ -23,6 +23,14 @@ interface UpdateContextValue {
   // 提示状态
   isDismissed: boolean;
   dismissUpdate: () => void;
+  /** 仅本次会话隐藏主动更新提示（下次启动继续提醒） */
+  isDismissedForSession: boolean;
+  dismissForSession: () => void;
+  /** 是否为便携版（便携版走浏览器下载，不走内置安装器） */
+  isPortable: boolean;
+  /** 是否开启启动时自动检查更新（默认开启） */
+  checkAppUpdatesOnStartup: boolean;
+  setCheckAppUpdatesOnStartup: (enabled: boolean) => void;
 
   // 操作方法
   checkUpdate: () => Promise<boolean>;
@@ -53,6 +61,10 @@ export function UpdateProvider({ children }: { children: React.ReactNode }) {
   const [isChecking, setIsChecking] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [isDismissed, setIsDismissed] = useState(false);
+  const [isDismissedForSession, setIsDismissedForSession] = useState(false);
+  const [isPortable, setIsPortable] = useState(false);
+  const [checkAppUpdatesOnStartup, setCheckAppUpdatesOnStartup] =
+    useState(true);
 
   // 从 localStorage 读取已关闭的版本
   useEffect(() => {
@@ -211,21 +223,57 @@ export function UpdateProvider({ children }: { children: React.ReactNode }) {
     }
   }, [updateInfo?.availableVersion]);
 
+  const dismissForSession = useCallback(() => {
+    setIsDismissedForSession(true);
+  }, []);
+
   const resetDismiss = useCallback(() => {
     setIsDismissed(false);
+    setIsDismissedForSession(false);
     localStorage.removeItem(DISMISSED_VERSION_KEY);
   }, []);
 
-  // 应用启动时自动检查更新
+  // 应用启动时读取便携模式与「启动时自动检查更新」偏好，延迟约 2.5 秒静默检查更新。
+  // 静默检查失败（如离线/网络波动）不弹报错打扰用户，仅在手动点「检查更新」时提示错误。
   useEffect(() => {
-    // 延迟1秒后检查，避免影响启动体验
-    const timer = setTimeout(() => {
-      checkUpdate().catch((err) =>
-        notifyBackgroundTaskFailed("updateCheck", err),
-      );
-    }, 1000);
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
 
-    return () => clearTimeout(timer);
+    void settingsApi
+      .isPortable()
+      .then((portable) => {
+        if (!cancelled) setIsPortable(portable);
+      })
+      .catch(() => {});
+
+    void settingsApi
+      .get()
+      .then((loaded) => {
+        if (cancelled) return;
+        const enabled = loaded?.checkAppUpdatesOnStartup ?? true;
+        setCheckAppUpdatesOnStartup(enabled);
+        if (!enabled) return;
+        timer = setTimeout(() => {
+          if (cancelled) return;
+          checkUpdate().catch((err) => {
+            console.debug("[UpdateContext] Silent startup update check failed:", err);
+          });
+        }, 2500);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        timer = setTimeout(() => {
+          if (cancelled) return;
+          checkUpdate().catch((err) => {
+            console.debug("[UpdateContext] Silent startup update check failed:", err);
+          });
+        }, 2500);
+      });
+
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+    };
   }, [checkUpdate]);
 
   // 后端手里有下好的包，就算有更新：离线、或主窗口重建后联网检查还没成功，
@@ -247,6 +295,11 @@ export function UpdateProvider({ children }: { children: React.ReactNode }) {
     error,
     isDismissed,
     dismissUpdate,
+    isDismissedForSession,
+    dismissForSession,
+    isPortable,
+    checkAppUpdatesOnStartup,
+    setCheckAppUpdatesOnStartup,
     checkUpdate,
     resetDismiss,
     readyUpdate,

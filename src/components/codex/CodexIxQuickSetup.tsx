@@ -804,6 +804,7 @@ function createIxUsageScript() {
 interface CodexIxQuickSetupProps {
   slot?: HTMLDivElement | null;
   currentId: string;
+  isProxyMode?: boolean;
   onApplied: (selection?: { model: string; effort: string }) => void;
   providers: Record<string, Provider>;
   onConfigured?: () => void | Promise<void>;
@@ -813,6 +814,7 @@ export function CodexIxQuickSetup({
   slot,
   providers,
   currentId,
+  isProxyMode = false,
   onApplied,
   onConfigured,
 }: CodexIxQuickSetupProps) {
@@ -964,6 +966,12 @@ export function CodexIxQuickSetup({
         await providersApi.add(provider, "codex");
       }
       await providersApi.switch(providerId, "codex");
+      void warmUpIxModelCatalog(
+        provider,
+        result.apiKey,
+        result.baseUrl,
+        onConfigured,
+      );
       onApplied();
 
       toast.success(`已获取并配置 ${providerName}，用量查询已启用`);
@@ -1013,6 +1021,12 @@ export function CodexIxQuickSetup({
         await providersApi.add(provider, "codex");
       }
       await providersApi.switch(providerId, "codex");
+      void warmUpIxModelCatalog(
+        provider,
+        normalizedApiKey,
+        codexOpenaiBaseUrl(IX_CODE_BASE_URL),
+        onConfigured,
+      );
       onApplied();
 
       setRelayApiKey("");
@@ -1038,6 +1052,14 @@ export function CodexIxQuickSetup({
         <KeyRound className="h-4 w-4 text-muted-foreground" />
         IX Codex 快速配置
       </div>
+      {isProxyMode && (
+        <div
+          role="status"
+          className="rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300"
+        >
+          当前 Codex 处于本地路由（代理）模式：下方快速配置仅保存/切换供应商条目，实际流量仍由顶部「路由」页签接管。如需直连中转，请先切回「直连」模式。
+        </div>
+      )}
       <div className="space-y-3">
         {slot &&
           active &&
@@ -1267,6 +1289,49 @@ function loadIxModels(providerId: string, key: string, origin: string) {
       return ids;
     },
   });
+}
+
+async function warmUpIxModelCatalog(
+  provider: Provider,
+  apiKey: string,
+  baseUrl: string,
+  onConfigured?: () => void | Promise<void>,
+) {
+  const origin = baseUrl.replace(/\/v\d+\/?$/i, "");
+  if (!apiKey || !ixOrigin.test(origin)) return;
+  try {
+    const ids = await loadIxModels(provider.id, apiKey, origin);
+    if (!ids.length) return;
+    const existingModels: Array<{ model: string }> =
+      provider.settingsConfig?.modelCatalog?.models ?? [];
+    const existingIds = existingModels.map((row) => row.model);
+    if (ids.every((id) => existingIds.includes(id)) && existingIds.length > 0) {
+      return;
+    }
+    const selected =
+      provider.settingsConfig?.ixModel ??
+      provider.settingsConfig?.ixDefaultModel ??
+      ids[0];
+    const mergedIds = Array.from(new Set([selected, ...ids, ...existingIds]));
+    const nextSettings = {
+      ...provider.settingsConfig,
+      modelCatalog: {
+        ...provider.settingsConfig?.modelCatalog,
+        models: mergedIds.map(
+          (model) =>
+            existingModels.find((row) => row.model === model) ?? { model },
+        ),
+      },
+    };
+    await providersApi.update(
+      { ...provider, settingsConfig: nextSettings },
+      "codex",
+      provider.id,
+    );
+    await onConfigured?.();
+  } catch {
+    // 后台预拉取失败静默忽略，用户仍可点击「应用配置」手动重试
+  }
 }
 
 function IxConnection({
